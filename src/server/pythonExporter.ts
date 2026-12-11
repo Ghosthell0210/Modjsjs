@@ -16,6 +16,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -294,8 +295,47 @@ class MoodleEvisaClient:
         self.logged_in = False
 
     def _create_tuned_session(self) -> requests.Session:
+        class _FastHTTPAdapter(HTTPAdapter):
+            def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+                try:
+                    return super().init_poolmanager(
+                        connections, maxsize, block=block, blocksize=524288, **pool_kwargs
+                    )
+                except TypeError:
+                    return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+            def proxy_manager_for(self, proxy, **proxy_kwargs):
+                try:
+                    return super().proxy_manager_for(proxy, blocksize=524288, **proxy_kwargs)
+                except TypeError:
+                    return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+        try:
+            from urllib3.util.retry import Retry
+
+            try:
+                retry_cfg = Retry(
+                    total=2,
+                    connect=2,
+                    read=1,
+                    backoff_factor=1.0,
+                    allowed_methods=frozenset(["GET", "HEAD"]),
+                    raise_on_status=False,
+                )
+            except TypeError:
+                retry_cfg = Retry(
+                    total=2,
+                    connect=2,
+                    read=1,
+                    backoff_factor=1.0,
+                    method_whitelist=frozenset(["GET", "HEAD"]),
+                    raise_on_status=False,
+                )
+        except Exception:
+            retry_cfg = 2
+
         sess = requests.Session()
-        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        adapter = _FastHTTPAdapter(pool_connections=8, pool_maxsize=8, max_retries=retry_cfg)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
         sess.headers.update(
@@ -343,22 +383,38 @@ class MoodleEvisaClient:
         self.userid = ""
         self.logged_in = False
 
-        r_get = self.session.get(self.base_url + "login/index.php", timeout=30)
-        r_get.raise_for_status()
-        soup_get = BeautifulSoup(r_get.text, "html.parser")
+        last_exc: Optional[Exception] = None
+        r_post = None
+        for attempt in range(2):
+            try:
+                r_get = self.session.get(self.base_url + "login/index.php", timeout=(30, 120))
+                r_get.raise_for_status()
+                soup_get = BeautifulSoup(r_get.text, "html.parser")
 
-        lt_el = soup_get.find("input", {"name": "logintoken"})
-        anc_el = soup_get.find("input", {"name": "anchor"})
-        payload = {
-            "anchor": anc_el.get("value", "") if anc_el else "",
-            "logintoken": lt_el.get("value", "") if lt_el else "",
-            "username": self.username,
-            "password": self.password,
-            "rememberusername": "1",
-        }
+                lt_el = soup_get.find("input", {"name": "logintoken"})
+                anc_el = soup_get.find("input", {"name": "anchor"})
+                payload = {
+                    "anchor": anc_el.get("value", "") if anc_el else "",
+                    "logintoken": lt_el.get("value", "") if lt_el else "",
+                    "username": self.username,
+                    "password": self.password,
+                    "rememberusername": "1",
+                }
 
-        r_post = self.session.post(self.base_url + "login/index.php", data=payload, timeout=30)
-        r_post.raise_for_status()
+                r_post = self.session.post(
+                    self.base_url + "login/index.php", data=payload, timeout=(30, 120)
+                )
+                r_post.raise_for_status()
+                break
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                raise
+
+        if r_post is None and last_exc is not None:
+            raise last_exc
 
         m_cfg = self._extract_m_cfg(r_post.text)
         soup_post = BeautifulSoup(r_post.text, "html.parser")
@@ -458,7 +514,7 @@ class MoodleEvisaClient:
                     "Content-Type": reader.content_type,
                     "Content-Length": str(len(reader)),
                 },
-                timeout=(30, 600),
+                timeout=(45, 900),
             )
         finally:
             reader.close()
@@ -486,11 +542,21 @@ class MoodleEvisaClient:
             if self.userid
             else f"{self.base_url}user/edit.php"
         )
-        r_edit = self.session.get(edit_url, timeout=30)
+        def _get_edit_page():
+            for attempt in range(2):
+                try:
+                    return self.session.get(edit_url, timeout=(30, 120))
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    if attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    raise
+
+        r_edit = _get_edit_page()
         if "/login/index.php" in r_edit.url:
             if not self.login():
                 raise RuntimeError("La sesión de Moodle expiró y no pudo renovarse.")
-            r_edit = self.session.get(edit_url, timeout=30)
+            r_edit = _get_edit_page()
         r_edit.raise_for_status()
         html = r_edit.text
         soup = BeautifulSoup(html, "html.parser")
@@ -584,7 +650,7 @@ class MoodleEvisaClient:
         payload = [(k, v) for k, v in form_data if k not in ("imagefile", "sesskey")]
         payload.extend([("imagefile", itemid), ("sesskey", self.sesskey), ("submitbutton", submit_val)])
 
-        r_save = self.session.post(f"{self.base_url}user/edit.php", data=payload, timeout=30)
+        r_save = self.session.post(f"{self.base_url}user/edit.php", data=payload, timeout=(30, 180))
         r_save.raise_for_status()
 
         profile_url = f"{self.base_url}user/profile.php?id={self.userid}"
@@ -617,15 +683,24 @@ class MoodleEvisaClient:
                 },
             }
         ]
-        r_frag = self.session.post(frag_url, json=frag_payload, timeout=30)
-        r_frag.raise_for_status()
-        frag_json = r_frag.json()
+        def _post_fragment(url: str):
+            for attempt in range(2):
+                try:
+                    resp = self.session.post(url, json=frag_payload, timeout=(30, 120))
+                    resp.raise_for_status()
+                    return resp.json()
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    if attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    raise
+
+        frag_url = f"{self.base_url}lib/ajax/service.php?sesskey={urllib.parse.quote(self.sesskey)}&info=core_get_fragment"
+        frag_json = _post_fragment(frag_url)
         if not isinstance(frag_json, list) or frag_json[0].get("error"):
             if self.login():
                 frag_url = f"{self.base_url}lib/ajax/service.php?sesskey={urllib.parse.quote(self.sesskey)}&info=core_get_fragment"
-                r_frag = self.session.post(frag_url, json=frag_payload, timeout=30)
-                r_frag.raise_for_status()
-                frag_json = r_frag.json()
+                frag_json = _post_fragment(frag_url)
             if not isinstance(frag_json, list) or frag_json[0].get("error"):
                 raise RuntimeError("No se pudo obtener core_calendar/event_form.")
 
@@ -674,26 +749,33 @@ class MoodleEvisaClient:
         total_parts = len(slices)
         if total_parts <= 1:
             path, part_name, offset, part_len = slices[0]
-            uploaded_parts = [
-                self._upload_to_ajax(
-                    path,
-                    repo_id=upload_repo_id,
-                    itemid=itemid,
-                    env="editor",
-                    client_id=client_id,
-                    maxbytes=maxbytes,
-                    areamaxbytes=areamaxbytes,
-                    ctx_id=ctx_id,
-                    progress_cb=(
-                        (lambda s, t, n=part_name: progress_cb(1, 1, n, s, t))
-                        if progress_cb
-                        else None
-                    ),
-                    upload_filename=part_name,
-                    offset=offset,
-                    part_length=part_len,
-                )
-            ]
+            single_res = None
+            for attempt in range(2):
+                try:
+                    single_res = self._upload_to_ajax(
+                        path,
+                        repo_id=upload_repo_id,
+                        itemid=itemid,
+                        env="editor",
+                        client_id=client_id,
+                        maxbytes=maxbytes,
+                        areamaxbytes=areamaxbytes,
+                        ctx_id=ctx_id,
+                        progress_cb=(
+                            (lambda s, t, n=part_name: progress_cb(1, 1, n, s, t))
+                            if progress_cb
+                            else None
+                        ),
+                        upload_filename=part_name,
+                        offset=offset,
+                        part_length=part_len,
+                    )
+                    break
+                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                    if attempt == 1:
+                        raise
+                    time.sleep(2.0)
+            uploaded_parts = [single_res]
         else:
             max_workers = min(3, total_parts)
             total_bytes_all = sum(s[3] for s in slices)
@@ -744,6 +826,7 @@ class MoodleEvisaClient:
                                 raise
                             with progress_lock:
                                 part_sent[idx] = 0
+                            time.sleep(2.0)
                 finally:
                     try:
                         worker_sess.close()
@@ -807,7 +890,7 @@ class MoodleEvisaClient:
                     "args": {"formdata": formdata},
                 }
             ],
-            timeout=30,
+            timeout=(30, 180),
         )
         r_sub.raise_for_status()
         sub_json = r_sub.json()
@@ -851,12 +934,12 @@ class MoodleEvisaClient:
         if not self.logged_in and not self.login():
             raise RuntimeError("No se pudo iniciar sesión en Moodle antes de descargar.")
 
-        resp = self.session.get(file_url, stream=True, timeout=(30, 300), allow_redirects=True)
+        resp = self.session.get(file_url, stream=True, timeout=(45, 600), allow_redirects=True)
         if "/login/index.php" in resp.url:
             resp.close()
             if not self.login():
                 raise RuntimeError("La sesión de Moodle expiró y no pudo renovarse para descargar.")
-            resp = self.session.get(file_url, stream=True, timeout=(30, 300), allow_redirects=True)
+            resp = self.session.get(file_url, stream=True, timeout=(45, 600), allow_redirects=True)
 
         if "/login/index.php" in resp.url:
             resp.close()
