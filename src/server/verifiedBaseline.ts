@@ -164,9 +164,9 @@ export const CODE_COMPARISON: CodeComparisonItem[] = [
     originalIssue:
       'No normaliza barra final en host, omite anchor, busca a[title="Enviar un mensaje"] (ausente en Boost) y getDirectUrl() lee self.data["token"] inexistente.',
     verifiedEvisaBehavior:
-      'Tema boost expone M.cfg.sesskey y #nav-notification-popover-container[data-userid]. login/token.php está deshabilitado (enablewsdescription).',
+      'Tema boost expone M.cfg.sesskey y data-userid. EVISA bloquea /login/token.php (enablewsdescription), /webservice/pluginfile.php (accessexception), /user/managetoken.php (0 claves) y no emite claves para /tokenpluginfile.php.',
     fixedStrategy:
-      'Normaliza URL, extrae logintoken/anchor reales, resuelve userid vía data-userid y M.cfg, y prescinde de token móvil usando pluginfile.php autenticado.',
+      'Normaliza URL, extrae logintoken/anchor reales, prioriza IPv4 y conserva los enlaces oficiales de aula.uclv.edu.cu intactos sin intermediarios.',
   },
   {
     area: 'Subida en Perfil',
@@ -219,11 +219,11 @@ export const ENDPOINT_REFERENCE = [
     response: 'Cookie MoodleSession + redirección a /my/ con M.cfg.sesskey y data-userid',
   },
   {
-    step: '02. Verificación Token Móvil',
+    step: '02. Verificación de Tokens Web',
     method: 'GET',
-    endpoint: '/login/token.php',
-    parameters: 'service=moodle_mobile_app, username, password',
-    response: 'En EVISA devuelve errorcode="enablewsdescription" (servicios web deshabilitados)',
+    endpoint: '/login/token.php · /user/managetoken.php · /tokenpluginfile.php',
+    parameters: 'service=moodle_mobile_app / core_files / claves de seguridad',
+    response: 'EVISA deshabilita servicios web y claves (enablewsdescription / tabla vacía); las descargas requieren sesión en aula.uclv.edu.cu',
   },
   {
     step: '03. Formulario de Evento (Calendario)',

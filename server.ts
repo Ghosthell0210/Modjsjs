@@ -92,6 +92,34 @@ async function startServer() {
     res.json({ diagnostic: activeDiagnostic });
   });
 
+  const uploadProgressMap = new Map<
+    string,
+    {
+      phase: string;
+      fileName: string;
+      partIndex: number;
+      totalParts: number;
+      loaded: number;
+      total: number;
+      done: boolean;
+    }
+  >();
+
+  app.get('/api/upload/progress/:id', (req, res) => {
+    const entry = uploadProgressMap.get(String(req.params.id || ''));
+    res.json(
+      entry || {
+        phase: 'waiting',
+        fileName: '',
+        partIndex: 0,
+        totalParts: 0,
+        loaded: 0,
+        total: 0,
+        done: false,
+      }
+    );
+  });
+
   // Real authorized upload endpoint (Calendar single-event bundle or Profile adaptive)
   app.post('/api/upload', upload.array('files', 20), async (req, res) => {
     const {
@@ -103,8 +131,10 @@ async function startServer() {
       eventName,
       eventDescription,
       autoFallbackToCalendar,
+      uploadId,
     } = req.body || {};
 
+    const trackId = typeof uploadId === 'string' && uploadId.trim() ? uploadId.trim() : '';
     const uploadedFiles = (req.files as Express.Multer.File[]) || [];
     if (!username || !password) {
       res.status(400).json({ error: 'Debes indicar usuario y contraseña de Moodle.' });
@@ -121,6 +151,39 @@ async function startServer() {
       mimeType: f.mimetype,
     }));
 
+    const onProgress = trackId
+      ? (info: {
+          phase: 'upload' | 'download';
+          fileName: string;
+          partIndex: number;
+          totalParts: number;
+          loaded: number;
+          total: number;
+        }) => {
+          uploadProgressMap.set(trackId, {
+            phase: info.phase,
+            fileName: info.fileName,
+            partIndex: info.partIndex,
+            totalParts: info.totalParts,
+            loaded: info.loaded,
+            total: info.total,
+            done: false,
+          });
+        }
+      : undefined;
+
+    if (trackId) {
+      uploadProgressMap.set(trackId, {
+        phase: 'login',
+        fileName: inputs[0].name,
+        partIndex: 1,
+        totalParts: inputs.length,
+        loaded: 0,
+        total: inputs[0].buffer.length,
+        done: false,
+      });
+    }
+
     let client: MoodleEvisaClient | null = null;
     try {
       client = new MoodleEvisaClient({
@@ -136,14 +199,30 @@ async function startServer() {
           ? await client.uploadProfileFiles(inputs, {
               autoFallbackToCalendar: autoFallbackToCalendar !== 'false',
               eventName: eventName ? String(eventName) : undefined,
+              onProgress,
             })
           : await client.uploadCalendarBundle(inputs, {
               eventName: eventName ? String(eventName) : undefined,
               eventDescription: eventDescription ? String(eventDescription) : undefined,
+              onProgress,
             });
+
+      if (trackId) {
+        uploadProgressMap.set(trackId, {
+          phase: 'done',
+          fileName: inputs[inputs.length - 1].name,
+          partIndex: inputs.length,
+          totalParts: inputs.length,
+          loaded: 1,
+          total: 1,
+          done: true,
+        });
+        setTimeout(() => uploadProgressMap.delete(trackId), 15000);
+      }
 
       res.json({ result });
     } catch (err: any) {
+      if (trackId) uploadProgressMap.delete(trackId);
       const status = err instanceof ProfileRestrictionError ? 422 : 400;
       const safeErr = redactSensitiveText(err?.message || 'Error ejecutando la subida en Moodle.', [
         String(password),
@@ -156,7 +235,7 @@ async function startServer() {
     }
   });
 
-  // Authenticated file download helper (since login/token.php is disabled on EVISA)
+  // Authenticated streaming file download helper (since login/token.php is disabled on EVISA)
   app.post('/api/download-proxy', async (req, res) => {
     const { host, username, password, proxyUrl, fileUrl } = req.body || {};
     if (!username || !password || !fileUrl) {
@@ -173,15 +252,26 @@ async function startServer() {
         password: String(password),
         proxyUrl: proxyUrl ? String(proxyUrl) : undefined,
       });
-      const file = await client.downloadAuthenticatedFile(String(fileUrl));
+      const file = await client.downloadAuthenticatedStream(String(fileUrl));
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
-      res.send(file.buffer);
+      if (file.contentLength > 0) {
+        res.setHeader('Content-Length', String(file.contentLength));
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        file.stream.on('error', reject);
+        res.on('close', resolve);
+        file.stream.on('end', resolve);
+        file.stream.pipe(res);
+      });
     } catch (err: any) {
       const safeErr = redactSensitiveText(err?.message || 'No se pudo descargar el archivo.', [
         String(password),
       ]);
-      res.status(400).json({ error: safeErr });
+      if (!res.headersSent) {
+        res.status(400).json({ error: safeErr });
+      }
     } finally {
       if (client?.loggedIn) {
         await client.logout();

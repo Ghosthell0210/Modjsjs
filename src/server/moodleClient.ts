@@ -52,6 +52,15 @@ export interface ProfileUploadResult {
   files: UploadedFileResult[];
 }
 
+export interface TransferProgress {
+  phase: 'upload' | 'download';
+  fileName: string;
+  partIndex: number;
+  totalParts: number;
+  loaded: number;
+  total: number;
+}
+
 export class ProfileRestrictionError extends Error {
   constructor(message: string) {
     super(message);
@@ -177,7 +186,9 @@ export class MoodleEvisaClient {
       data?: any;
       headers?: Record<string, string>;
       timeoutMs?: number;
-      responseType?: 'text' | 'arraybuffer';
+      responseType?: 'text' | 'arraybuffer' | 'stream';
+      onUploadProgress?: (loaded: number, total: number) => void;
+      onDownloadProgress?: (loaded: number, total: number) => void;
     }
   ): Promise<{ status: number; finalUrl: string; data: any; headers: Record<string, any> }> {
     let currentUrl = urlOrPath.startsWith('http')
@@ -206,6 +217,16 @@ export class MoodleEvisaClient {
         responseType: options?.responseType ?? 'text',
         validateStatus: () => true,
         ...agents,
+        onUploadProgress: options?.onUploadProgress
+          ? (evt) => {
+              options.onUploadProgress!(evt.loaded, evt.total || 0);
+            }
+          : undefined,
+        onDownloadProgress: options?.onDownloadProgress
+          ? (evt) => {
+              options.onDownloadProgress!(evt.loaded, evt.total || 0);
+            }
+          : undefined,
         headers: {
           'User-Agent': DEFAULT_USER_AGENT,
           ...(this.cookies.size > 0 ? { Cookie: this.cookieHeader() } : {}),
@@ -217,6 +238,9 @@ export class MoodleEvisaClient {
       this.storeSetCookies(resp.headers['set-cookie']);
 
       if ([301, 302, 303, 307, 308].includes(resp.status) && resp.headers.location) {
+        if (options?.responseType === 'stream' && resp.data?.destroy) {
+          resp.data.destroy();
+        }
         const nextUrl = new URL(resp.headers.location, currentUrl).toString();
         currentUrl = nextUrl;
         if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && currentMethod === 'POST')) {
@@ -523,6 +547,9 @@ export class MoodleEvisaClient {
     maxbytes: string;
     areamaxbytes: string;
     ctxId: string;
+    partIndex?: number;
+    totalParts?: number;
+    onProgress?: (info: TransferProgress) => void;
   }): Promise<{ url: string; file: string; id: string }> {
     const safeName = sanitizeFilename(params.file.name);
     const maxBytesNum = Number(params.maxbytes);
@@ -559,8 +586,23 @@ export class MoodleEvisaClient {
 
     const res = await this.request('POST', 'repository/repository_ajax.php?action=upload', {
       data: multipart.body,
-      headers: { 'Content-Type': multipart.contentType },
-      timeoutMs: 120000,
+      headers: {
+        'Content-Type': multipart.contentType,
+        'Content-Length': String(multipart.body.length),
+      },
+      timeoutMs: 300000,
+      onUploadProgress: params.onProgress
+        ? (loaded, total) => {
+            params.onProgress!({
+              phase: 'upload',
+              fileName: safeName,
+              partIndex: params.partIndex ?? 1,
+              totalParts: params.totalParts ?? 1,
+              loaded: Math.min(loaded, params.file.buffer.length),
+              total: total > 0 ? Math.min(total, params.file.buffer.length) : params.file.buffer.length,
+            });
+          }
+        : undefined,
     });
 
     let json: any;
@@ -586,7 +628,11 @@ export class MoodleEvisaClient {
 
   public async uploadProfileFiles(
     files: UploadFileInput[],
-    options?: { autoFallbackToCalendar?: boolean; eventName?: string }
+    options?: {
+      autoFallbackToCalendar?: boolean;
+      eventName?: string;
+      onProgress?: (info: TransferProgress) => void;
+    }
   ): Promise<ProfileUploadResult | CalendarUploadResult> {
     if (!this.loggedIn) {
       await this.login();
@@ -631,6 +677,7 @@ export class MoodleEvisaClient {
       if (options?.autoFallbackToCalendar) {
         const calResult = await this.uploadCalendarBundle(files, {
           eventName: options.eventName || `Respaldo ${sanitizeFilename(files[0].name)}`,
+          onProgress: options.onProgress,
         });
         return {
           ...calResult,
@@ -695,6 +742,9 @@ export class MoodleEvisaClient {
       maxbytes,
       areamaxbytes,
       ctxId,
+      partIndex: 1,
+      totalParts: 1,
+      onProgress: options?.onProgress,
     });
 
     const submitValue =
@@ -738,7 +788,12 @@ export class MoodleEvisaClient {
 
   public async uploadCalendarBundle(
     files: UploadFileInput[],
-    options?: { eventName?: string; eventDescription?: string; date?: Date }
+    options?: {
+      eventName?: string;
+      eventDescription?: string;
+      date?: Date;
+      onProgress?: (info: TransferProgress) => void;
+    }
   ): Promise<CalendarUploadResult> {
     if (!this.loggedIn) {
       await this.login();
@@ -812,7 +867,8 @@ export class MoodleEvisaClient {
 
     // 2. Upload ALL files/parts using the EXACT same description[itemid]
     const draftUploads: Array<{ name: string; size: number; draftUrl: string }> = [];
-    for (const file of files) {
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
       const up = await this.uploadToAjaxRepository({
         file,
         repoId: uploadRepoId,
@@ -822,6 +878,9 @@ export class MoodleEvisaClient {
         maxbytes,
         areamaxbytes,
         ctxId,
+        partIndex: idx + 1,
+        totalParts: files.length,
+        onProgress: options?.onProgress,
       });
       draftUploads.push({
         name: up.file,
@@ -921,7 +980,25 @@ export class MoodleEvisaClient {
     };
   }
 
-  public async downloadAuthenticatedFile(fileUrl: string): Promise<{
+  private parseDownloadHeaders(fileUrl: string, headers: Record<string, any>) {
+    const parsedTarget = new URL(fileUrl);
+    const disposition = String(headers['content-disposition'] || '');
+    const matchName = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+    const rawName = matchName
+      ? decodeURIComponent(matchName[1])
+      : decodeURIComponent(parsedTarget.pathname.split('/').pop() || 'archivo');
+    const lenNum = Number(headers['content-length'] || 0);
+    return {
+      contentType: String(headers['content-type'] || 'application/octet-stream'),
+      contentLength: Number.isFinite(lenNum) && lenNum > 0 ? lenNum : 0,
+      fileName: sanitizeFilename(rawName),
+    };
+  }
+
+  public async downloadAuthenticatedFile(
+    fileUrl: string,
+    onProgress?: (loaded: number, total: number, fileName: string) => void
+  ): Promise<{
     buffer: Buffer;
     contentType: string;
     fileName: string;
@@ -935,25 +1012,89 @@ export class MoodleEvisaClient {
       await this.login();
     }
 
-    const res = await this.request('GET', fileUrl, {
+    const guessedName = sanitizeFilename(
+      decodeURIComponent(parsedTarget.pathname.split('/').pop() || 'archivo')
+    );
+
+    let res = await this.request('GET', fileUrl, {
       responseType: 'arraybuffer',
-      timeoutMs: 120000,
+      timeoutMs: 300000,
+      onDownloadProgress: onProgress
+        ? (loaded, total) => onProgress(loaded, total, guessedName)
+        : undefined,
     });
 
+    // If session expired and Moodle redirected to login page, log in again and retry once
+    if (res.finalUrl.includes('/login/index.php')) {
+      await this.login();
+      res = await this.request('GET', fileUrl, {
+        responseType: 'arraybuffer',
+        timeoutMs: 300000,
+        onDownloadProgress: onProgress
+          ? (loaded, total) => onProgress(loaded, total, guessedName)
+          : undefined,
+      });
+    }
+
+    if (res.finalUrl.includes('/login/index.php')) {
+      throw new Error('Moodle solicitó inicio de sesión válido para descargar este archivo.');
+    }
     if (res.status >= 400) {
       throw new Error(`Error descargando archivo desde Moodle (HTTP ${res.status}).`);
     }
 
-    const disposition = String(res.headers['content-disposition'] || '');
-    const matchName = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
-    const rawName = matchName
-      ? decodeURIComponent(matchName[1])
-      : decodeURIComponent(parsedTarget.pathname.split('/').pop() || 'archivo');
-
+    const meta = this.parseDownloadHeaders(fileUrl, res.headers);
     return {
       buffer: Buffer.from(res.data),
-      contentType: String(res.headers['content-type'] || 'application/octet-stream'),
-      fileName: sanitizeFilename(rawName),
+      contentType: meta.contentType,
+      fileName: meta.fileName,
+    };
+  }
+
+  public async downloadAuthenticatedStream(fileUrl: string): Promise<{
+    stream: NodeJS.ReadableStream;
+    contentType: string;
+    contentLength: number;
+    fileName: string;
+  }> {
+    const parsedTarget = new URL(fileUrl);
+    const parsedBase = new URL(this.baseUrl);
+    if (parsedTarget.host !== parsedBase.host) {
+      throw new Error('Solo se permite descargar archivos pertenecientes al host Moodle configurado.');
+    }
+    if (!this.loggedIn) {
+      await this.login();
+    }
+
+    let res = await this.request('GET', fileUrl, {
+      responseType: 'stream',
+      timeoutMs: 300000,
+    });
+
+    if (res.finalUrl.includes('/login/index.php')) {
+      if (res.data?.destroy) res.data.destroy();
+      await this.login();
+      res = await this.request('GET', fileUrl, {
+        responseType: 'stream',
+        timeoutMs: 300000,
+      });
+    }
+
+    if (res.finalUrl.includes('/login/index.php')) {
+      if (res.data?.destroy) res.data.destroy();
+      throw new Error('Moodle solicitó inicio de sesión válido para descargar este archivo.');
+    }
+    if (res.status >= 400) {
+      if (res.data?.destroy) res.data.destroy();
+      throw new Error(`Error descargando archivo desde Moodle (HTTP ${res.status}).`);
+    }
+
+    const meta = this.parseDownloadHeaders(fileUrl, res.headers);
+    return {
+      stream: res.data as NodeJS.ReadableStream,
+      contentType: meta.contentType,
+      contentLength: meta.contentLength,
+      fileName: meta.fileName,
     };
   }
 }

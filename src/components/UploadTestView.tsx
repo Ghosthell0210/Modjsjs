@@ -30,9 +30,24 @@ export const UploadTestView: React.FC = () => {
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
 
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{
+    label: string;
+    loaded: number;
+    total: number;
+    pct: number;
+  } | null>(null);
+
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<UploadResult | null>(null);
+
+  const [directDownloadUrl, setDirectDownloadUrl] = useState('');
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{
+    fileName: string;
+    loaded: number;
+    total: number;
+    pct: number;
+  } | null>(null);
 
   const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -56,9 +71,48 @@ export const UploadTestView: React.FC = () => {
     setError(null);
     setResult(null);
     setUploading(true);
+    const totalSelectedBytes = selectedFiles.reduce((acc, f) => acc + f.size, 0);
+    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setUploadProgress({
+      label: 'Enviando archivos al servidor...',
+      loaded: 0,
+      total: totalSelectedBytes,
+      pct: 0,
+    });
+
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    const startMoodlePoll = () => {
+      if (pollTimer) return;
+      pollTimer = setInterval(async () => {
+        try {
+          const pr = await fetch(`/api/upload/progress/${encodeURIComponent(uploadId)}`);
+          if (!pr.ok) return;
+          const p = await pr.json();
+          if (p.phase === 'login') {
+            setUploadProgress({
+              label: 'Iniciando sesión en EVISA...',
+              loaded: 0,
+              total: p.total || totalSelectedBytes,
+              pct: 5,
+            });
+          } else if (p.phase === 'upload') {
+            const pct = p.total > 0 ? Math.min(100, Math.round((p.loaded * 100) / p.total)) : 0;
+            setUploadProgress({
+              label: `Subiendo a EVISA (${p.partIndex}/${p.totalParts}): ${p.fileName}`,
+              loaded: p.loaded,
+              total: p.total,
+              pct,
+            });
+          }
+        } catch {
+          // ignore transient poll error
+        }
+      }, 450);
+    };
 
     try {
       const form = new FormData();
+      form.append('uploadId', uploadId);
       form.append('host', host);
       form.append('username', username);
       form.append('password', password);
@@ -72,28 +126,79 @@ export const UploadTestView: React.FC = () => {
         form.append('files', file, file.name);
       }
 
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        body: form,
+      const data = await new Promise<any>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/upload');
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            const pct = Math.min(100, Math.round((evt.loaded * 100) / evt.total));
+            setUploadProgress({
+              label:
+                pct >= 100
+                  ? 'Conectando con EVISA para subir...'
+                  : '1/2 Transfiriendo archivo al servidor...',
+              loaded: evt.loaded,
+              total: evt.total,
+              pct,
+            });
+            if (pct >= 100) {
+              startMoodlePoll();
+            }
+          }
+        };
+
+        xhr.upload.onload = () => {
+          startMoodlePoll();
+        };
+
+        xhr.onload = () => {
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(parsed);
+            } else {
+              reject(new Error(parsed.error || `Error HTTP ${xhr.status} durante la subida.`));
+            }
+          } catch {
+            reject(new Error(`Respuesta inválida del servidor (HTTP ${xhr.status}).`));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Error de red durante la subida.'));
+        xhr.send(form);
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'No se pudo completar la subida.');
-      }
+
       setResult(data.result);
     } catch (err: any) {
       setError(err?.message || 'Error inesperado durante la subida.');
     } finally {
+      if (pollTimer) clearInterval(pollTimer);
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
-  const handleAuthenticatedDownload = async (fileUrl: string, fileName: string) => {
-    if (!username || !password) {
-      setError('Introduce usuario y contraseña arriba para descargar usando la sesión Moodle.');
+  const handleAuthenticatedDownload = async (fileUrl: string, fallbackName = 'archivo_evisa') => {
+    const targetUrl = fileUrl.trim();
+    if (!targetUrl) {
+      setError('Introduce la URL de aula.uclv.edu.cu que deseas descargar.');
       return;
     }
-    setDownloadingUrl(fileUrl);
+    if (!username || !password) {
+      setError('Introduce usuario y contraseña arriba para iniciar sesión antes de descargar.');
+      return;
+    }
+
+    setError(null);
+    setDownloadingUrl(targetUrl);
+    setDownloadProgress({
+      fileName: fallbackName,
+      loaded: 0,
+      total: 0,
+      pct: 0,
+    });
+
     try {
       const res = await fetch('/api/download-proxy', {
         method: 'POST',
@@ -103,26 +208,57 @@ export const UploadTestView: React.FC = () => {
           username,
           password,
           proxyUrl: proxyUrl.trim() || undefined,
-          fileUrl,
+          fileUrl: targetUrl,
         }),
       });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || `Error HTTP ${res.status} al descargar.`);
       }
-      const blob = await res.blob();
+
+      const disp = res.headers.get('content-disposition') || '';
+      const dispMatch = disp.match(/filename="?([^";\n]+)"?/i);
+      const resolvedName = dispMatch ? dispMatch[1] : fallbackName;
+      const total = Number(res.headers.get('content-length') || 0);
+      const contentType = res.headers.get('content-type') || 'application/octet-stream';
+
+      let blob: Blob;
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: BlobPart[] = [];
+        let loaded = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            setDownloadProgress({
+              fileName: resolvedName,
+              loaded,
+              total,
+              pct: total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : 0,
+            });
+          }
+        }
+        blob = new Blob(chunks, { type: contentType });
+      } else {
+        blob = await res.blob();
+      }
+
       const objUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = objUrl;
-      a.download = fileName;
+      a.download = resolvedName;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(objUrl);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
     } catch (err: any) {
       setError(err?.message || 'Fallo en la descarga autenticada.');
     } finally {
       setDownloadingUrl(null);
+      setDownloadProgress(null);
     }
   };
 
@@ -309,6 +445,23 @@ export const UploadTestView: React.FC = () => {
             )}
           </div>
 
+          {uploadProgress && (
+            <div className="p-4 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-800">{uploadProgress.label}</span>
+                <span className="font-mono tabular-nums text-slate-600">
+                  {uploadProgress.pct}% ({formatFileSize(uploadProgress.loaded)} /{' '}
+                  {formatFileSize(uploadProgress.total)})
+                </span>
+              </div>
+              <progress
+                value={uploadProgress.pct}
+                max={100}
+                className="w-full h-2 rounded overflow-hidden accent-blue-700"
+              />
+            </div>
+          )}
+
           {error && (
             <div className="p-3.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -330,6 +483,63 @@ export const UploadTestView: React.FC = () => {
             </span>
           </div>
         </form>
+      </section>
+
+      {/* Direct Authenticated Download Card */}
+      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+        <div>
+          <h3 className="text-base font-semibold text-slate-900">
+            Descarga Autenticada desde Enlace EVISA (sin token)
+          </h3>
+          <p className="mt-1 text-xs text-slate-500">
+            Como EVISA tiene desactivado <code className="font-mono">login/token.php</code>, esta
+            herramienta inicia sesión primero con tus credenciales de arriba y descarga cualquier URL{' '}
+            <code className="font-mono">pluginfile.php</code> mostrando el progreso en tiempo real.
+          </p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-3">
+          <input
+            type="url"
+            value={directDownloadUrl}
+            onChange={(e) => setDirectDownloadUrl(e.target.value)}
+            placeholder="https://aula.uclv.edu.cu/pluginfile.php/.../archivo.ext"
+            className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+          />
+          <button
+            type="button"
+            disabled={Boolean(downloadingUrl)}
+            onClick={() => void handleAuthenticatedDownload(directDownloadUrl)}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {downloadingUrl === directDownloadUrl.trim() && downloadingUrl
+              ? 'Descargando...'
+              : 'Iniciar sesión y descargar'}
+          </button>
+        </div>
+
+        {downloadProgress && (
+          <div className="p-4 rounded-md bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-800 truncate">
+                Descargando: {downloadProgress.fileName}
+              </span>
+              <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                {downloadProgress.total > 0
+                  ? `${downloadProgress.pct}% (${formatFileSize(downloadProgress.loaded)} / ${formatFileSize(downloadProgress.total)})`
+                  : formatFileSize(downloadProgress.loaded)}
+              </span>
+            </div>
+            {downloadProgress.total > 0 && (
+              <progress
+                value={downloadProgress.pct}
+                max={100}
+                className="w-full h-2 rounded overflow-hidden accent-slate-900"
+              />
+            )}
+          </div>
+        )}
       </section>
 
       {/* Upload Result Panel */}
@@ -400,9 +610,9 @@ export const UploadTestView: React.FC = () => {
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <button
                         type="button"
-                        disabled={downloadingUrl === f.persistentUrl}
-                        onClick={() => handleAuthenticatedDownload(f.persistentUrl, f.name)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+                        disabled={Boolean(downloadingUrl)}
+                        onClick={() => void handleAuthenticatedDownload(f.persistentUrl, f.name)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors"
                       >
                         <Download className="w-3.5 h-3.5" />
                         {downloadingUrl === f.persistentUrl ? 'Descargando...' : 'Descargar'}

@@ -149,8 +149,8 @@ export const PythonAndDocsView: React.FC<PythonAndDocsViewProps> = ({
                 Paquete Python Corregido (Bot de Telegram Exportable)
               </h3>
               <p className="text-xs text-slate-500">
-                Listo para desplegar en cualquier servidor Python con soporte proxy SOCKS5 y
-                agrupación en evento único.
+                Listo para PluggedHost con preferencia IPv4, MTProto 2 GB acelerado (cryptg), división sin copias
+                en disco, actualización GitHub automática (/actualiza) y enlaces puros de EVISA.
               </p>
             </div>
           </div>

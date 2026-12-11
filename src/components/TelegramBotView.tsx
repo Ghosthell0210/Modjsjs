@@ -351,7 +351,7 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({ botStatus, onR
                 /login usuario contraseña
               </dt>
               <dd className="text-xs text-slate-600">
-                Inicia sesión en EVISA y borra el mensaje del chat.
+                Inicia sesión en EVISA, la guarda como cuenta predeterminada en .env y borra el mensaje.
               </dd>
             </div>
             <div className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1">
@@ -377,8 +377,10 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({ botStatus, onR
               </dd>
             </div>
             <div className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1">
-              <dt className="font-mono text-xs font-medium text-blue-700">/host &lt;url&gt;</dt>
-              <dd className="text-xs text-slate-600">Cambia la instancia Moodle objetivo.</dd>
+              <dt className="font-mono text-xs font-medium text-blue-700">/descargar &lt;url&gt;</dt>
+              <dd className="text-xs text-slate-600">
+                Inicia sesión en EVISA, descarga con progreso y envía el archivo al chat.
+              </dd>
             </div>
             <div className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1">
               <dt className="font-mono text-xs font-medium text-blue-700">
@@ -387,16 +389,34 @@ export const TelegramBotView: React.FC<TelegramBotViewProps> = ({ botStatus, onR
               <dd className="text-xs text-slate-600">Configura o desactiva proxy HTTP/SOCKS.</dd>
             </div>
             <div className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1">
+              <dt className="font-mono text-xs font-medium text-blue-700">
+                /actualizar · /actualiza · /update
+              </dt>
+              <dd className="text-xs text-slate-600">
+                Sincroniza con GitHub (enlaza automáticamente si falta .git tras subir el ZIP) y reinicia si hay cambios.
+              </dd>
+            </div>
+            <div className="py-2.5 flex flex-col sm:flex-row sm:justify-between gap-1">
               <dt className="font-mono text-xs font-medium text-blue-700">/status · /logout</dt>
               <dd className="text-xs text-slate-600">
-                Consulta estado actual o limpia la sesión Moodle de memoria.
+                Consulta estado actual o cierra sesión y elimina la cuenta predeterminada.
               </dd>
             </div>
           </dl>
 
-          <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-500">
-            Límite de descarga de Telegram Bot API estándar: 20 MB por envío. Para archivos de hasta
-            500 MB sin dividir, utiliza la pestaña Subida Real o divide en partes con /bundle.
+          <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-500 space-y-1.5">
+            <p>
+              Bot API estándar limita a 20 MB entrada / 50 MB salida. Descarga el paquete Python para
+              PluggedHost e ingresa tu API_ID y API_HASH para subir y descargar hasta 2 GB por MTProto
+              acelerado (<code className="font-mono">cryptg</code> + conexiones paralelas), usando la
+              carpeta local del bot y división por rangos sin duplicar partes en disco.
+            </p>
+            <p>
+              EVISA deshabilita todos los tokens web (<code className="font-mono">login/token.php</code>,{' '}
+              <code className="font-mono">managetoken.php</code> y <code className="font-mono">tokenpluginfile.php</code>).
+              El bot mantiene intactos los enlaces de <code className="font-mono">aula.uclv.edu.cu</code> sin
+              intermediarios para descargar sin gastar megas manteniendo tu sesión iniciada en el navegador o ADM.
+            </p>
           </div>
         </section>
       </div>

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import axios from 'axios';
 import {
   MoodleEvisaClient,
@@ -12,6 +13,32 @@ import {
   validateMoodleHost,
   validateProxyUrl,
 } from './security.ts';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function renderProgressText(
+  title: string,
+  fileName: string,
+  loaded: number,
+  total: number,
+  startedAtMs: number
+): string {
+  const elapsed = Math.max(0.05, (Date.now() - startedAtMs) / 1000);
+  const speed = Math.round(loaded / elapsed);
+  let stats = `${formatBytes(loaded)} · ${formatBytes(speed)}/s`;
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((loaded * 100) / total));
+    const filled = Math.round((pct / 100) * 12);
+    const bar = '█'.repeat(filled) + '░'.repeat(12 - filled);
+    stats = `[${bar}] ${pct}% · ${formatBytes(loaded)} / ${formatBytes(total)} · ${formatBytes(speed)}/s`;
+  }
+  return `${title}\nArchivo: ${fileName}\n${stats}`;
+}
 
 export interface BotActivityEntry {
   id: string;
@@ -64,7 +91,18 @@ export class TelegramBotEngine {
   };
 
   private readonly chatSessions = new Map<string, ChatSessionState>();
+  private readonly downloadLinks = new Map<string, string>();
   private readonly logs: BotActivityEntry[] = [];
+
+  private registerDownloadLink(url: string): string {
+    const id = crypto.randomBytes(5).toString('hex');
+    this.downloadLinks.set(id, url);
+    if (this.downloadLinks.size > 500) {
+      const oldest = this.downloadLinks.keys().next().value;
+      if (oldest) this.downloadLinks.delete(oldest);
+    }
+    return id;
+  }
 
   private addLog(chatId: string, level: BotActivityEntry['level'], message: string, secrets: string[] = []) {
     const cleanMsg = redactSensitiveText(message, [this.botToken, ...secrets]);
@@ -201,7 +239,7 @@ export class TelegramBotEngine {
           {
             offset: this.updateOffset,
             timeout: 25,
-            allowed_updates: ['message'],
+            allowed_updates: ['message', 'callback_query'],
           },
           signal
         );
@@ -212,6 +250,11 @@ export class TelegramBotEngine {
             await this.handleMessage(upd.message).catch((err) => {
               const chatId = String(upd.message?.chat?.id || 'unknown');
               this.addLog(chatId, 'error', err?.message || 'Error procesando mensaje.');
+            });
+          } else if (upd.callback_query) {
+            await this.handleCallbackQuery(upd.callback_query).catch((err) => {
+              const chatId = String(upd.callback_query?.message?.chat?.id || 'unknown');
+              this.addLog(chatId, 'error', err?.message || 'Error procesando botón.');
             });
           }
         }
@@ -246,43 +289,151 @@ export class TelegramBotEngine {
     return existing;
   }
 
-  private async sendText(chatId: string, text: string) {
-    await this.tgCall('sendMessage', {
+  private async sendText(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, any>
+  ): Promise<number> {
+    const res = await this.tgCall<{ message_id: number }>('sendMessage', {
       chat_id: chatId,
       text: redactSensitiveText(text, [this.botToken]),
       disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
+    return res.message_id;
   }
 
-  private async downloadTelegramFile(fileId: string, fallbackName: string): Promise<UploadFileInput> {
+  private async editText(
+    chatId: string,
+    messageId: number,
+    text: string,
+    replyMarkup?: Record<string, any>
+  ): Promise<void> {
+    await this.tgCall('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: redactSensitiveText(text, [this.botToken]),
+      disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    }).catch(() => {});
+  }
+
+  private createProgressUpdater(chatId: string, messageId: number) {
+    let lastTs = 0;
+    let lastText = '';
+    let inFlight = false;
+    let closed = false;
+
+    return {
+      close: () => {
+        closed = true;
+      },
+      push: (text: string, force = false) => {
+        if (closed || text === lastText) return;
+        const now = Date.now();
+        if (!force && (now - lastTs < 1800 || inFlight)) return;
+        lastTs = now;
+        lastText = text;
+        inFlight = true;
+        void this.editText(chatId, messageId, text).finally(() => {
+          inFlight = false;
+        });
+      },
+    };
+  }
+
+  private async sendDocumentWithProgress(
+    chatId: string,
+    fileName: string,
+    buffer: Buffer,
+    contentType: string,
+    caption: string,
+    onProgress: (loaded: number, total: number) => void
+  ): Promise<void> {
+    const boundary = `----TgBotDoc${crypto.randomBytes(12).toString('hex')}`;
+    const safeName = sanitizeFilename(fileName).replace(/"/g, '_');
+    const prefix = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n${caption}\r\n` +
+        `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\nContent-Type: ${contentType || 'application/octet-stream'}\r\n\r\n`,
+      'utf-8'
+    );
+    const suffix = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf-8');
+    const body = Buffer.concat([prefix, buffer, suffix]);
+    const url = `https://api.telegram.org/bot${this.botToken}/sendDocument`;
+    const res = await axios.post(url, body, {
+      timeout: 300000,
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': String(body.length),
+      },
+      validateStatus: () => true,
+      onUploadProgress: (evt) => {
+        onProgress(Math.min(evt.loaded, buffer.length), buffer.length);
+      },
+    });
+    if (!res.data?.ok) {
+      const desc = res.data?.description || `Error HTTP ${res.status} enviando documento.`;
+      throw new Error(redactSensitiveText(desc, [this.botToken]));
+    }
+  }
+
+  private async downloadTelegramFile(
+    fileId: string,
+    fallbackName: string,
+    onProgress?: (loaded: number, total: number, fileName: string) => void
+  ): Promise<UploadFileInput> {
     const fileMeta = await this.tgCall<{ file_path?: string; file_size?: number }>('getFile', {
       file_id: fileId,
     });
     if (!fileMeta.file_path) {
       throw new Error('Telegram no devolvió la ruta del archivo.');
     }
+    const safeName = sanitizeFilename(fallbackName || fileMeta.file_path.split('/').pop() || 'archivo');
+    const totalExpected = Number(fileMeta.file_size || 0);
     const url = `https://api.telegram.org/file/bot${this.botToken}/${fileMeta.file_path}`;
     const res = await axios.get(url, {
       responseType: 'arraybuffer',
-      timeout: 120000,
+      timeout: 180000,
+      onDownloadProgress: onProgress
+        ? (evt) => {
+            onProgress(evt.loaded, evt.total || totalExpected, safeName);
+          }
+        : undefined,
     });
-    const safeName = sanitizeFilename(fallbackName || fileMeta.file_path.split('/').pop() || 'archivo');
     return {
       name: safeName,
       buffer: Buffer.from(res.data),
     };
   }
 
-  private formatUploadSummary(result: ProfileUploadResult | CalendarUploadResult): string {
+  private buildUploadResponse(result: ProfileUploadResult | CalendarUploadResult): {
+    text: string;
+    replyMarkup: Record<string, any>;
+  } {
+    const inline_keyboard = result.files.slice(0, 8).map((f) => [
+      {
+        text: `⬇️ Descargar ${f.name.slice(0, 28)}`,
+        callback_data: `dl:${this.registerDownloadLink(f.persistentUrl)}`,
+      },
+    ]);
+
     if (result.target === 'perfil') {
       const f = result.files[0];
-      return [
-        'Subida completada en Perfil (EVISA)',
-        result.notice,
-        `Archivo: ${f.name}`,
-        `Perfil: ${result.profileUrl}`,
-        `Recurso: ${f.persistentUrl}`,
-      ].join('\n');
+      return {
+        text: [
+          'Subida completada en Perfil (EVISA)',
+          result.notice,
+          `Archivo: ${f.name}`,
+          `Perfil: ${result.profileUrl}`,
+          `Recurso: ${f.persistentUrl}`,
+          '',
+          'Pulsa el botón o usa /descargar <url> para bajar con sesión autenticada.',
+        ].join('\n'),
+        replyMarkup: { inline_keyboard },
+      };
     }
 
     const lines = [
@@ -292,9 +443,109 @@ export class TelegramBotEngine {
       `URL del evento: ${result.eventUrl}`,
       `Archivos agrupados (${result.files.length}):`,
       ...result.files.map((f, idx) => `${idx + 1}. ${f.name}\n   ${f.persistentUrl}`),
+      '',
+      'Pulsa un botón o pega cualquier enlace de EVISA (/descargar <url>) para bajar con sesión autenticada.',
     ].filter(Boolean);
 
-    return lines.join('\n');
+    return {
+      text: lines.join('\n'),
+      replyMarkup: { inline_keyboard },
+    };
+  }
+
+  private async processMoodleDownload(chatId: string, fileUrl: string, session: ChatSessionState) {
+    if (!session.client || !session.client.loggedIn) {
+      await this.sendText(chatId, 'Primero inicia sesión en Moodle con: /login usuario contraseña');
+      return;
+    }
+
+    const msgId = await this.sendText(chatId, 'Iniciando sesión/descarga autenticada desde EVISA...');
+    const updater = this.createProgressUpdater(chatId, msgId);
+    const dlStart = Date.now();
+
+    try {
+      const downloaded = await session.client.downloadAuthenticatedFile(
+        fileUrl,
+        (loaded, total, fileName) => {
+          updater.push(
+            renderProgressText('1/2 Descargando desde EVISA (sesión autenticada)...', fileName, loaded, total, dlStart),
+            total > 0 && loaded >= total
+          );
+        }
+      );
+
+      if (downloaded.buffer.length > 50 * 1024 * 1024) {
+        updater.close();
+        await this.editText(
+          chatId,
+          msgId,
+          `Descargado desde EVISA (${formatBytes(downloaded.buffer.length)}), supera el límite de 50 MB de Bot API estándar. Usa el bot Python en PluggedHost con API_ID/API_HASH para hasta 2 GB.`
+        );
+        return;
+      }
+
+      const upStart = Date.now();
+      await this.sendDocumentWithProgress(
+        chatId,
+        downloaded.fileName,
+        downloaded.buffer,
+        downloaded.contentType,
+        `Descargado desde EVISA: ${downloaded.fileName} (${formatBytes(downloaded.buffer.length)})`,
+        (loaded, total) => {
+          updater.push(
+            renderProgressText('2/2 Enviando archivo a Telegram...', downloaded.fileName, loaded, total, upStart),
+            total > 0 && loaded >= total
+          );
+        }
+      );
+
+      updater.close();
+      await this.editText(
+        chatId,
+        msgId,
+        `Descarga completada: ${downloaded.fileName} (${formatBytes(downloaded.buffer.length)})`
+      );
+      this.addLog(chatId, 'success', `Descarga autenticada enviada a Telegram: ${downloaded.fileName}`);
+    } catch (err: any) {
+      updater.close();
+      const errMsg = err?.message || 'Error descargando desde EVISA.';
+      this.addLog(chatId, 'error', errMsg);
+      await this.editText(chatId, msgId, `Error descargando desde EVISA: ${errMsg}`);
+    }
+  }
+
+  private async handleCallbackQuery(query: any) {
+    const chatId = String(query.message?.chat?.id || '');
+    const data = String(query.data || '');
+    if (!chatId) return;
+
+    if (!this.isChatAuthorized(chatId)) {
+      await this.tgCall('answerCallbackQuery', {
+        callback_query_id: query.id,
+        text: 'No autorizado.',
+        show_alert: true,
+      }).catch(() => {});
+      return;
+    }
+
+    if (data.startsWith('dl:')) {
+      const sid = data.slice(3);
+      const url = this.downloadLinks.get(sid);
+      if (!url) {
+        await this.tgCall('answerCallbackQuery', {
+          callback_query_id: query.id,
+          text: 'Enlace expirado. Usa /descargar <url>.',
+          show_alert: true,
+        }).catch(() => {});
+        return;
+      }
+      await this.tgCall('answerCallbackQuery', {
+        callback_query_id: query.id,
+        text: 'Iniciando descarga autenticada...',
+      }).catch(() => {});
+      const session = this.getOrCreateSession(chatId);
+      await this.processMoodleDownload(chatId, url, session);
+    }
   }
 
   private async handleMessage(msg: any) {
@@ -315,6 +566,13 @@ export class TelegramBotEngine {
 
     if (text.startsWith('/')) {
       await this.handleCommand(chatId, msg.message_id, text, session);
+      return;
+    }
+
+    // Check if user pasted a Moodle EVISA link directly
+    const urlMatch = text.match(/https?:\/\/aula\.uclv\.edu\.cu\/[^\s<>"']+/i);
+    if (urlMatch && !msg.document && !msg.photo && !msg.video && !msg.audio) {
+      await this.processMoodleDownload(chatId, urlMatch[0], session);
       return;
     }
 
@@ -343,7 +601,7 @@ export class TelegramBotEngine {
     }
 
     if (!fileId) {
-      await this.sendText(chatId, 'Envía un archivo o usa /help para ver los comandos disponibles.');
+      await this.sendText(chatId, 'Envía un archivo, un enlace de aula.uclv.edu.cu o usa /help.');
       return;
     }
 
@@ -356,7 +614,7 @@ export class TelegramBotEngine {
     if (fileSize > 20 * 1024 * 1024) {
       await this.sendText(
         chatId,
-        'Telegram Bot API limita la descarga de bots estándar a 20 MB por archivo (EVISA admite hasta 500 MB vía subida directa en la consola web o dividiendo en partes).'
+        'Telegram Bot API limita la descarga estándar a 20 MB por archivo. Usa el bot Python de PluggedHost con API_ID/API_HASH para subir hasta 2 GB o divide en partes.'
       );
       return;
     }
@@ -378,28 +636,56 @@ export class TelegramBotEngine {
       return;
     }
 
-    await this.sendText(chatId, `Procesando "${sanitizeFilename(fileName)}" en modo ${session.mode}...`);
-    try {
-      const fileInput = await this.downloadTelegramFile(fileId, fileName);
-      let result: ProfileUploadResult | CalendarUploadResult;
+    const safeFileName = sanitizeFilename(fileName);
+    const statusMsgId = await this.sendText(chatId, `1/2 Descargando de Telegram: ${safeFileName}...`);
+    const updater = this.createProgressUpdater(chatId, statusMsgId);
 
+    try {
+      const dlStart = Date.now();
+      const fileInput = await this.downloadTelegramFile(fileId, fileName, (loaded, total, name) => {
+        updater.push(
+          renderProgressText('1/2 Descargando de Telegram...', name, loaded, total, dlStart),
+          total > 0 && loaded >= total
+        );
+      });
+
+      const upStart = Date.now();
+      const onUploadProgress = (info: { fileName: string; partIndex: number; totalParts: number; loaded: number; total: number }) => {
+        updater.push(
+          renderProgressText(
+            info.totalParts > 1 ? `2/2 Subiendo a EVISA (${info.partIndex}/${info.totalParts})...` : '2/2 Subiendo a EVISA...',
+            info.fileName,
+            info.loaded,
+            info.total,
+            upStart
+          ),
+          info.total > 0 && info.loaded >= info.total
+        );
+      };
+
+      let result: ProfileUploadResult | CalendarUploadResult;
       if (session.mode === 'perfil') {
         result = await session.client.uploadProfileFiles([fileInput], {
           autoFallbackToCalendar: this.config.autoFallbackToCalendar,
           eventName: fileInput.name,
+          onProgress: onUploadProgress,
         });
       } else {
         result = await session.client.uploadCalendarBundle([fileInput], {
           eventName: fileInput.name,
+          onProgress: onUploadProgress,
         });
       }
 
+      updater.close();
       this.addLog(chatId, 'success', `Subida completada (${result.target}): ${fileInput.name}`);
-      await this.sendText(chatId, this.formatUploadSummary(result));
+      const summary = this.buildUploadResponse(result);
+      await this.editText(chatId, statusMsgId, summary.text, summary.replyMarkup);
     } catch (err: any) {
+      updater.close();
       const errMsg = err instanceof ProfileRestrictionError ? err.message : err?.message || 'Error en subida.';
       this.addLog(chatId, 'error', errMsg);
-      await this.sendText(chatId, `Error en subida: ${errMsg}`);
+      await this.editText(chatId, statusMsgId, `Error en subida: ${errMsg}`);
     }
   }
 
@@ -421,15 +707,15 @@ export class TelegramBotEngine {
           'Comandos disponibles:',
           '/login <usuario> <contraseña> — Inicia sesión en Moodle (se borra el mensaje por seguridad)',
           '/logout — Cierra la sesión activa en Moodle',
-          '/host <url> — Cambia el host Moodle (por defecto aula.uclv.edu.cu)',
           '/proxy <url|off> — Configura o desactiva proxy HTTP/SOCKS',
           '/mode <calendar|perfil> — Selecciona el destino de subida',
           '/bundle <nombre_evento> — Inicia un lote multiparte para agrupar en un solo evento',
           '/publish — Sube todas las partes del lote en un único evento de calendario',
+          '/descargar <url> — Descarga autenticada desde pluginfile.php con progreso',
           '/cancel — Cancela el lote pendiente',
           '/status — Muestra estado de la sesión',
           '',
-          'Nota EVISA: Perfil solo admite 1 imagen (.jpg/.png/.gif). Calendario admite cualquier formato hasta 500 MB por archivo (20 MB máx por envío directo de Telegram).',
+          'También puedes pegar directamente un enlace de aula.uclv.edu.cu para descargarlo.',
         ].join('\n')
       );
       return;
@@ -548,6 +834,16 @@ export class TelegramBotEngine {
       return;
     }
 
+    if (cmd === '/download' || cmd === '/descargar') {
+      const url = parts[1] || '';
+      if (!url) {
+        await this.sendText(chatId, 'Uso: /descargar <url_de_aula_uclv>');
+        return;
+      }
+      await this.processMoodleDownload(chatId, url, session);
+      return;
+    }
+
     if (cmd === '/publish') {
       if (!session.client || !session.client.loggedIn) {
         await this.sendText(chatId, 'Primero inicia sesión con /login.');
@@ -563,23 +859,53 @@ export class TelegramBotEngine {
       session.batchEventName = undefined;
       session.pendingBatch = [];
 
-      await this.sendText(chatId, `Descargando y agrupando ${items.length} archivos en un único evento...`);
+      const statusMsgId = await this.sendText(chatId, `Descargando y agrupando ${items.length} archivos...`);
+      const updater = this.createProgressUpdater(chatId, statusMsgId);
+
       try {
         const downloaded: UploadFileInput[] = [];
-        for (const item of items) {
-          downloaded.push(await this.downloadTelegramFile(item.fileId, item.fileName));
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const dlStart = Date.now();
+          downloaded.push(
+            await this.downloadTelegramFile(item.fileId, item.fileName, (loaded, total, name) => {
+              updater.push(
+                renderProgressText(`Descargando de Telegram (${i + 1}/${items.length})...`, name, loaded, total, dlStart),
+                total > 0 && loaded >= total
+              );
+            })
+          );
         }
-        const result = await session.client.uploadCalendarBundle(downloaded, { eventName: batchName });
+
+        const upStart = Date.now();
+        const result = await session.client.uploadCalendarBundle(downloaded, {
+          eventName: batchName,
+          onProgress: (info) => {
+            updater.push(
+              renderProgressText(
+                `Subiendo a EVISA (${info.partIndex}/${info.totalParts})...`,
+                info.fileName,
+                info.loaded,
+                info.total,
+                upStart
+              ),
+              info.total > 0 && info.loaded >= info.total
+            );
+          },
+        });
+        updater.close();
         this.addLog(
           chatId,
           'success',
           `Evento único "${result.eventName}" publicado con ${result.files.length} partes.`
         );
-        await this.sendText(chatId, this.formatUploadSummary(result));
+        const summary = this.buildUploadResponse(result);
+        await this.editText(chatId, statusMsgId, summary.text, summary.replyMarkup);
       } catch (err: any) {
+        updater.close();
         const cleanErr = err?.message || 'Error publicando el lote.';
         this.addLog(chatId, 'error', cleanErr);
-        await this.sendText(chatId, `Error al publicar lote: ${cleanErr}`);
+        await this.editText(chatId, statusMsgId, `Error al publicar lote: ${cleanErr}`);
       }
       return;
     }
