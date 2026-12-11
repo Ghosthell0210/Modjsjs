@@ -8,19 +8,23 @@ export interface PythonModuleFile {
 }
 
 const MOODLE_CLIENT_PY = `import html as html_lib
+import http.client
 import json
 import os
 import re
 import shutil
 import socket
 import tempfile
+import threading
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 
 def _enable_ipv4_preference() -> None:
@@ -39,6 +43,32 @@ def _enable_ipv4_preference() -> None:
 
     socket.getaddrinfo = _ipv4_first_getaddrinfo
     socket._evisa_ipv4_patched = True
+
+
+def _enable_high_throughput_http() -> None:
+    """Amplía blocksize de http.client de 8 KB a 512 KB y activa TCP_NODELAY para acelerar subidas HTTPS."""
+    if not getattr(http.client.HTTPConnection, "_evisa_fast_patched", False):
+        orig_init = http.client.HTTPConnection.__init__
+
+        def _fast_http_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            if getattr(self, "blocksize", 8192) < 524288:
+                self.blocksize = 524288
+
+        http.client.HTTPConnection.__init__ = _fast_http_init
+        http.client.HTTPConnection._evisa_fast_patched = True
+
+    try:
+        import urllib3.connection as u3conn
+
+        opts = list(getattr(u3conn.HTTPConnection, "default_socket_options", []))
+        if (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) not in opts:
+            opts.append((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
+        if (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) not in opts:
+            opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+        u3conn.HTTPConnection.default_socket_options = opts
+    except Exception:
+        pass
 
 
 class ProfileRestrictionError(Exception):
@@ -141,12 +171,15 @@ class ProgressMultipartReader:
             self.file_size = max(0, actual_size - self.offset)
         else:
             self.file_size = max(0, min(int(part_length), actual_size - self.offset))
-        self.total_len = len(self.prefix) + self.file_size + len(self.suffix)
+        self._prefix_len = len(self.prefix)
+        self._body_end = self._prefix_len + self.file_size
+        self.total_len = self._body_end + len(self.suffix)
         self.fh = open(file_path, "rb")
         if self.offset > 0:
             self.fh.seek(self.offset)
         self.pos = 0
         self.sent_file = 0
+        self._last_cb_sent = 0
         self.callback = callback
         if self.callback and self.file_size == 0:
             self.callback(0, 0)
@@ -158,28 +191,45 @@ class ProgressMultipartReader:
     def __len__(self) -> int:
         return self.total_len
 
+    def _emit_progress(self, force: bool = False) -> None:
+        if not self.callback:
+            return
+        if force or self.sent_file - self._last_cb_sent >= 262144:
+            self._last_cb_sent = self.sent_file
+            self.callback(self.sent_file, self.file_size)
+
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            size = 262144
+            size = 524288
+        # Ruta rápida sin copias bytearray mientras se lee el cuerpo binario del archivo
+        if self._prefix_len <= self.pos < self._body_end:
+            file_rem = self._body_end - self.pos
+            chunk = self.fh.read(min(size, file_rem))
+            if not chunk:
+                return b""
+            self.pos += len(chunk)
+            self.sent_file += len(chunk)
+            self._emit_progress(force=(self.sent_file >= self.file_size))
+            return chunk
+
         out = bytearray()
         while len(out) < size:
             rem = size - len(out)
-            if self.pos < len(self.prefix):
+            if self.pos < self._prefix_len:
                 chunk = self.prefix[self.pos : self.pos + rem]
                 out.extend(chunk)
                 self.pos += len(chunk)
-            elif self.pos < len(self.prefix) + self.file_size:
-                file_rem = (len(self.prefix) + self.file_size) - self.pos
+            elif self.pos < self._body_end:
+                file_rem = self._body_end - self.pos
                 chunk = self.fh.read(min(rem, file_rem))
                 if not chunk:
                     break
                 out.extend(chunk)
                 self.pos += len(chunk)
                 self.sent_file += len(chunk)
-                if self.callback:
-                    self.callback(self.sent_file, self.file_size)
+                self._emit_progress(force=(self.sent_file >= self.file_size))
             elif self.pos < self.total_len:
-                s_idx = self.pos - (len(self.prefix) + self.file_size)
+                s_idx = self.pos - self._body_end
                 chunk = self.suffix[s_idx : s_idx + rem]
                 out.extend(chunk)
                 self.pos += len(chunk)
@@ -195,11 +245,13 @@ class ProgressMultipartReader:
 
 
 def build_upload_slices(
-    file_path: str, max_part_bytes: int = 490 * 1024 * 1024
+    file_path: str,
+    max_part_bytes: int = 490 * 1024 * 1024,
+    display_name: Optional[str] = None,
 ) -> List[Tuple[str, str, int, int]]:
     """Calcula segmentos [offset, length] sin duplicar el archivo en disco."""
     size = os.path.getsize(file_path)
-    base_name = os.path.basename(file_path)
+    base_name = os.path.basename(display_name) if display_name else os.path.basename(file_path)
     if max_part_bytes <= 0 or size <= max_part_bytes:
         return [(file_path, base_name, 0, size)]
 
@@ -225,20 +277,13 @@ class MoodleEvisaClient:
         proxy_url: Optional[str] = None,
     ):
         _enable_ipv4_preference()
+        _enable_high_throughput_http()
         self.username = username.strip()
         self.password = password
         self.base_url = host.strip().rstrip("/") + "/"
         self.proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
-            }
-        )
+        self.session = self._create_tuned_session()
         if self.proxies:
             self.session.proxies.update(self.proxies)
 
@@ -247,6 +292,29 @@ class MoodleEvisaClient:
         self.theme = ""
         self.home_context_id = "2"
         self.logged_in = False
+
+    def _create_tuned_session(self) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                )
+            }
+        )
+        return sess
+
+    def _clone_worker_session(self) -> requests.Session:
+        worker = self._create_tuned_session()
+        worker.headers.update(self.session.headers)
+        if self.session.proxies:
+            worker.proxies.update(self.session.proxies)
+        worker.cookies.update(self.session.cookies.get_dict())
+        return worker
 
     @staticmethod
     def _extract_m_cfg(html: str) -> dict:
@@ -347,6 +415,7 @@ class MoodleEvisaClient:
         upload_filename: Optional[str] = None,
         offset: int = 0,
         part_length: Optional[int] = None,
+        session_override: Optional[requests.Session] = None,
     ) -> dict:
         filename = upload_filename or os.path.basename(file_path)
         size_bytes = part_length if part_length is not None else os.path.getsize(file_path)
@@ -371,6 +440,7 @@ class MoodleEvisaClient:
             "savepath": "/",
         }
 
+        sess = session_override or self.session
         reader = ProgressMultipartReader(
             fields=data,
             field_name="repo_upload_file",
@@ -381,7 +451,7 @@ class MoodleEvisaClient:
             part_length=part_length,
         )
         try:
-            resp = self.session.post(
+            resp = sess.post(
                 f"{self.base_url}repository/repository_ajax.php?action=upload",
                 data=reader,
                 headers={
@@ -406,6 +476,7 @@ class MoodleEvisaClient:
         auto_fallback_calendar: bool = True,
         event_name: Optional[str] = None,
         progress_cb: Optional[Callable[[int, int, str, int, int], None]] = None,
+        display_name: Optional[str] = None,
     ) -> dict:
         if not self.logged_in and not self.login():
             raise RuntimeError("No se pudo iniciar sesión en Moodle.")
@@ -436,19 +507,21 @@ class MoodleEvisaClient:
                 pass
 
         has_desc_editor = "description_editor" in html
-        first_ext = os.path.splitext(file_paths[0])[1].lower() if file_paths else ""
+        first_ext = os.path.splitext(display_name or file_paths[0])[1].lower() if file_paths else ""
         is_single_valid_image = len(file_paths) == 1 and first_ext in accepted_exts
+        clean_first = os.path.basename(display_name) if display_name else os.path.basename(file_paths[0])
 
         if not has_desc_editor and not is_single_valid_image:
             reason = (
                 f"EVISA solo admite 1 imagen ({', '.join(accepted_exts)}) en Perfil; "
-                f"recibido '{os.path.basename(file_paths[0])}'."
+                f"recibido '{clean_first}'."
             )
             if auto_fallback_calendar:
                 cal_res = self.upload_file_calendar(
                     file_paths,
-                    event_name=event_name or f"Respaldo {os.path.basename(file_paths[0])}",
+                    event_name=event_name or f"Respaldo {clean_first}",
                     progress_cb=progress_cb,
+                    display_names=[clean_first] if len(file_paths) == 1 else None,
                 )
                 cal_res["routed_from_profile"] = True
                 cal_res["notice"] = reason + " Redirigido automáticamente a Calendario."
@@ -491,7 +564,7 @@ class MoodleEvisaClient:
         ctx_m = re.search(r'"context"\\s*:\\s*\\{"id"\\s*:\\s*(\\d+)', html)
         ctx_id = ctx_m.group(1) if ctx_m else self.home_context_id
 
-        fname = os.path.basename(file_paths[0])
+        fname = clean_first
         up = self._upload_to_ajax(
             file_paths[0],
             repo_id=upload_repo_id,
@@ -502,6 +575,7 @@ class MoodleEvisaClient:
             areamaxbytes=areamaxbytes,
             ctx_id=ctx_id,
             progress_cb=(lambda s, t: progress_cb(1, 1, fname, s, t)) if progress_cb else None,
+            upload_filename=fname,
         )
 
         submit_el = form.find(attrs={"name": "submitbutton"})
@@ -525,6 +599,7 @@ class MoodleEvisaClient:
         file_paths: List[str],
         event_name: Optional[str] = None,
         progress_cb: Optional[Callable[[int, int, str, int, int], None]] = None,
+        display_names: Optional[List[str]] = None,
     ) -> dict:
         if not self.logged_in and not self.login():
             raise RuntimeError("No se pudo iniciar sesión en Moodle.")
@@ -592,31 +667,96 @@ class MoodleEvisaClient:
 
         # Dividir lógicamente archivos > límite EVISA sin crear copias extra en disco
         slices: List[Tuple[str, str, int, int]] = []
-        for path in file_paths:
-            slices.extend(build_upload_slices(path, safe_part_limit))
+        for idx_path, path in enumerate(file_paths):
+            dname = display_names[idx_path] if display_names and idx_path < len(display_names) else None
+            slices.extend(build_upload_slices(path, safe_part_limit, display_name=dname))
 
-        uploaded_parts = []
         total_parts = len(slices)
-        for idx, (path, part_name, offset, part_len) in enumerate(slices, start=1):
-            up = self._upload_to_ajax(
-                path,
-                repo_id=upload_repo_id,
-                itemid=itemid,
-                env="editor",
-                client_id=client_id,
-                maxbytes=maxbytes,
-                areamaxbytes=areamaxbytes,
-                ctx_id=ctx_id,
-                progress_cb=(
-                    (lambda s, t, i=idx, n=part_name: progress_cb(i, total_parts, n, s, t))
-                    if progress_cb
-                    else None
-                ),
-                upload_filename=part_name,
-                offset=offset,
-                part_length=part_len,
-            )
-            uploaded_parts.append(up)
+        if total_parts <= 1:
+            path, part_name, offset, part_len = slices[0]
+            uploaded_parts = [
+                self._upload_to_ajax(
+                    path,
+                    repo_id=upload_repo_id,
+                    itemid=itemid,
+                    env="editor",
+                    client_id=client_id,
+                    maxbytes=maxbytes,
+                    areamaxbytes=areamaxbytes,
+                    ctx_id=ctx_id,
+                    progress_cb=(
+                        (lambda s, t, n=part_name: progress_cb(1, 1, n, s, t))
+                        if progress_cb
+                        else None
+                    ),
+                    upload_filename=part_name,
+                    offset=offset,
+                    part_length=part_len,
+                )
+            ]
+        else:
+            max_workers = min(3, total_parts)
+            total_bytes_all = sum(s[3] for s in slices)
+            part_sent = [0] * total_parts
+            completed_count = 0
+            progress_lock = threading.Lock()
+            results_by_idx: Dict[int, dict] = {}
+            label_title = event_name or slices[0][1]
+
+            def _upload_part(idx: int, item_slice: Tuple[str, str, int, int]) -> Tuple[int, dict]:
+                nonlocal completed_count
+                s_path, s_name, s_off, s_len = item_slice
+
+                def _on_part_progress(sent: int, _part_total: int) -> None:
+                    if not progress_cb:
+                        return
+                    with progress_lock:
+                        part_sent[idx] = sent
+                        agg = sum(part_sent)
+                        active_num = min(total_parts, completed_count + 1)
+                    progress_cb(active_num, total_parts, label_title, agg, total_bytes_all)
+
+                worker_sess = self._clone_worker_session()
+                try:
+                    for attempt in range(2):
+                        try:
+                            res_up = self._upload_to_ajax(
+                                s_path,
+                                repo_id=upload_repo_id,
+                                itemid=itemid,
+                                env="editor",
+                                client_id=client_id,
+                                maxbytes=maxbytes,
+                                areamaxbytes=areamaxbytes,
+                                ctx_id=ctx_id,
+                                progress_cb=_on_part_progress if progress_cb else None,
+                                upload_filename=s_name,
+                                offset=s_off,
+                                part_length=s_len,
+                                session_override=worker_sess,
+                            )
+                            with progress_lock:
+                                part_sent[idx] = s_len
+                                completed_count += 1
+                            return idx, res_up
+                        except requests.RequestException:
+                            if attempt == 1:
+                                raise
+                            with progress_lock:
+                                part_sent[idx] = 0
+                finally:
+                    try:
+                        worker_sess.close()
+                    except Exception:
+                        pass
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_upload_part, i, sl) for i, sl in enumerate(slices)]
+                for fut in as_completed(futures):
+                    p_idx, p_res = fut.result()
+                    results_by_idx[p_idx] = p_res
+
+            uploaded_parts = [results_by_idx[i] for i in range(total_parts)]
 
         title = event_name or (
             uploaded_parts[0]["file"]
@@ -1996,12 +2136,14 @@ async def run_telethon_bot(bot_token: str, api_id: int, api_hash: str) -> None:
                 status_msg = await event.reply(f"Iniciando descarga y subida de {len(queued_msgs)} archivos...")
                 updater = ThrottledProgressUpdater(loop, lambda txt: status_msg.edit(txt))
                 local_paths: List[str] = []
+                local_names: List[str] = []
                 try:
                     for idx, item in enumerate(queued_msgs, start=1):
                         if isinstance(item, str):
                             local_paths.append(item)
+                            local_names.append(os.path.basename(item))
                             continue
-                        fname = (item.file.name if item.file else None) or f"parte_{idx}"
+                        fname = os.path.basename((item.file.name if item.file else None) or f"parte_{idx}")
                         dl_start = time.monotonic()
 
                         async def on_tg_dl(rec: int, tot: int, i=idx, n=fname, s=dl_start):
@@ -2016,23 +2158,27 @@ async def run_telethon_bot(bot_token: str, api_id: int, api_hash: str) -> None:
                         item_size = (item.file.size if item.file else 0) or 0
                         tmp_dir = get_evisa_temp_dir()
                         check_free_space(item_size, tmp_dir)
-                        dest = os.path.join(tmp_dir, f"{uuid.uuid4().hex[:6]}_{os.path.basename(fname)}")
+                        dest = os.path.join(tmp_dir, f"{uuid.uuid4().hex[:6]}_{fname}")
                         saved = await fast_download_message_media(mt_client, item, dest, progress_cb=on_tg_dl)
                         local_paths.append(saved)
+                        local_names.append(fname)
 
                     up_start = time.monotonic()
 
                     def on_ev_up(part_idx: int, total_parts: int, fname: str, sent: int, total: int):
                         force = total > 0 and sent >= total
+                        label = (
+                            f"2/2 Subiendo a EVISA ({min(3, total_parts)} hilos · {total_parts} partes)..."
+                            if total_parts > 1
+                            else "2/2 Subiendo a EVISA..."
+                        )
                         updater.push(
-                            render_progress_text(
-                                f"Subiendo a EVISA (parte {part_idx}/{total_parts})...", fname, sent, total, up_start
-                            ),
+                            render_progress_text(label, fname, sent, total, up_start),
                             force=force,
                         )
 
                     res = await asyncio.to_thread(
-                        client.upload_file_calendar, local_paths, title, on_ev_up
+                        client.upload_file_calendar, local_paths, title, on_ev_up, local_names
                     )
                     updater.close()
                     await send_upload_result(chat_id, res, status_msg)
@@ -2104,7 +2250,7 @@ async def run_telethon_bot(bot_token: str, api_id: int, api_hash: str) -> None:
                 def on_ev_up(part_idx: int, total_parts: int, part_name: str, sent: int, total: int):
                     force = total > 0 and sent >= total
                     label = (
-                        f"2/2 Subiendo a EVISA (parte {part_idx}/{total_parts})..."
+                        f"2/2 Subiendo a EVISA ({min(3, total_parts)} hilos · {total_parts} partes)..."
                         if total_parts > 1
                         else "2/2 Subiendo a EVISA..."
                     )
@@ -2115,11 +2261,11 @@ async def run_telethon_bot(bot_token: str, api_id: int, api_hash: str) -> None:
 
                 if cfg["mode"] == "perfil":
                     res = await asyncio.to_thread(
-                        client.upload_file_perfil, [saved_path], True, fname, on_ev_up
+                        client.upload_file_perfil, [saved_path], True, fname, on_ev_up, fname
                     )
                 else:
                     res = await asyncio.to_thread(
-                        client.upload_file_calendar, [saved_path], fname, on_ev_up
+                        client.upload_file_calendar, [saved_path], fname, on_ev_up, [fname]
                     )
                 updater.close()
                 await send_upload_result(chat_id, res, status_msg)
@@ -2373,7 +2519,8 @@ def run_ptb_bot(bot_token: str) -> None:
         if not is_authorized(update.effective_chat.id):
             return
         cfg = get_cfg(update.effective_chat.id)
-        for p in cfg["bundle_files"]:
+        for item in cfg["bundle_files"]:
+            p = item[0] if isinstance(item, tuple) else item
             if isinstance(p, str) and os.path.exists(p):
                 os.remove(p)
         cfg["bundle_files"] = []
@@ -2433,8 +2580,12 @@ def run_ptb_bot(bot_token: str) -> None:
             await update.message.reply_text("No hay archivos pendientes en el lote.")
             return
 
-        files = list(cfg["bundle_files"])
-        title = cfg["bundle_name"] or os.path.basename(files[0])
+        raw_items = list(cfg["bundle_files"])
+        files = [item[0] if isinstance(item, tuple) else item for item in raw_items]
+        names = [
+            item[1] if isinstance(item, tuple) else os.path.basename(item) for item in raw_items
+        ]
+        title = cfg["bundle_name"] or names[0]
         cfg["bundle_files"] = []
         cfg["bundle_name"] = None
 
@@ -2444,13 +2595,19 @@ def run_ptb_bot(bot_token: str) -> None:
         up_start = time.monotonic()
 
         def on_ev_up(part_idx: int, total_parts: int, fname: str, sent: int, total: int):
+            force = total > 0 and sent >= total
+            label = (
+                f"Subiendo a EVISA ({min(3, total_parts)} hilos · {total_parts} partes)..."
+                if total_parts > 1
+                else "Subiendo a EVISA..."
+            )
             updater.push(
-                render_progress_text(f"Subiendo a EVISA (parte {part_idx}/{total_parts})...", fname, sent, total, up_start),
-                force=(total > 0 and sent >= total),
+                render_progress_text(label, fname, sent, total, up_start),
+                force=force,
             )
 
         try:
-            res = await asyncio.to_thread(client.upload_file_calendar, files, title, on_ev_up)
+            res = await asyncio.to_thread(client.upload_file_calendar, files, title, on_ev_up, names)
             updater.close()
             await send_upload_summary(status_msg, res)
         except Exception as exc:
@@ -2515,7 +2672,7 @@ def run_ptb_bot(bot_token: str) -> None:
             return
 
         if cfg["bundle_name"]:
-            cfg["bundle_files"].append(tmp_path)
+            cfg["bundle_files"].append((tmp_path, fname))
             await status_msg.edit_text(
                 f"Parte {len(cfg['bundle_files'])} añadida al lote '{cfg['bundle_name']}'. Usa /publish para finalizar."
             )
@@ -2524,16 +2681,22 @@ def run_ptb_bot(bot_token: str) -> None:
         up_start = time.monotonic()
 
         def on_ev_up(part_idx: int, total_parts: int, part_name: str, sent: int, total: int):
+            force = total > 0 and sent >= total
+            label = (
+                f"2/2 Subiendo a EVISA ({min(3, total_parts)} hilos · {total_parts} partes)..."
+                if total_parts > 1
+                else "2/2 Subiendo a EVISA..."
+            )
             updater.push(
-                render_progress_text("2/2 Subiendo a EVISA...", part_name, sent, total, up_start),
-                force=(total > 0 and sent >= total),
+                render_progress_text(label, part_name, sent, total, up_start),
+                force=force,
             )
 
         try:
             if cfg["mode"] == "perfil":
-                res = await asyncio.to_thread(client.upload_file_perfil, [tmp_path], True, fname, on_ev_up)
+                res = await asyncio.to_thread(client.upload_file_perfil, [tmp_path], True, fname, on_ev_up, fname)
             else:
-                res = await asyncio.to_thread(client.upload_file_calendar, [tmp_path], fname, on_ev_up)
+                res = await asyncio.to_thread(client.upload_file_calendar, [tmp_path], fname, on_ev_up, [fname])
             updater.close()
             await send_upload_summary(status_msg, res)
         except ProfileRestrictionError as err:
@@ -2640,7 +2803,7 @@ const README_MD = `# Bot de Telegram para Moodle EVISA (aula.uclv.edu.cu)
    - \`TELEGRAM_API_ID\` y \`TELEGRAM_API_HASH\` (opcionales, de my.telegram.org, para habilitar descargas y subidas paralelas de hasta **2 GB**)
    - \`ALLOWED_CHAT_IDS\` y tu cuenta Moodle predeterminada (\`MOODLE_USERNAME\` / \`MOODLE_PASSWORD\` en \`.env\`)
 5. **Cuenta Moodle predeterminada**: Si inicias sesión en consola o con \`/login usuario contraseña\`, el bot la guarda como predeterminada en \`.env\` y vuelve a iniciar sesión automáticamente en cada reinicio. Usa \`/logout\` para quitarla.
-6. **Descargas rápidas sin llenar el disco**: Incluye \`cryptg>=0.6.1\` (Python 3.14), transferencias paralelas multi-conexión, almacenamiento temporal en la carpeta local del bot (\`.evisa_tmp\`) y división lógica por rangos de bytes (cero copias extra al dividir archivos > 490 MB).
+6. **Descargas y subidas rápidas sin llenar el disco**: Incluye \`cryptg>=0.6.1\` (Python 3.14), transferencias paralelas MTProto, bloques HTTPS de **512 KB** (\`TCP_NODELAY\` y lectura directa sin copias) para subir archivos únicos < 490 MB intactos, subida paralela de hasta **3 partes simultáneas** para > 490 MB o \`/bundle\`, y almacenamiento temporal en \`.evisa_tmp\`.
 7. **Enlaces directos sin consumo de megas**: EVISA deshabilita todos los tokens web nativos (\`login/token.php\`, \`webservice/pluginfile.php\`, \`user/managetoken.php\` y claves \`tokenpluginfile.php\`). Por ello el bot conserva intactos los enlaces \`https://aula.uclv.edu.cu/pluginfile.php/...\` sin pasar por intermediarios. Inicia sesión una vez en tu navegador o navegador interno de ADM para descargar directo desde \`.cu\`, o usa \`/descargar <url>\` / botón inline si prefieres recibir el archivo en Telegram.
 8. **Actualización en PluggedHost**: Ejecuta \`/actualizar\` (o \`/actualiza\` / \`/update\`) en Telegram, o \`actualiza\` / \`update\` en la consola. Si subiste el proyecto en ZIP y falta \`.git\`, detecta automáticamente \`GIT_ADDRESS\` / \`GITHUB_REPO_URL\` del servidor (o puedes pasar \`/actualizar <url_repo>\` una sola vez), enlaza el repositorio sin borrar tu \`.env\` ni sesión, instala dependencias y reinicia el bot.
 9. Incluye preferencia automática **IPv4** en \`MoodleClient.py\` para evitar bloqueos/timeouts IPv6 contra \`aula.uclv.edu.cu\`.
@@ -2652,7 +2815,7 @@ export function getPythonPackageFiles(): PythonModuleFile[] {
       filename: 'MoodleClient.py',
       title: 'Cliente Moodle EVISA Verificado',
       description:
-        'Incluye progreso real multipart, preferencia IPv4 estable, descarga autenticada, carpeta local y división > 490 MB con cero copias extra.',
+        'Incluye bloques HTTPS de 512 KB, subida paralela de hasta 3 partes, preferencia IPv4, carpeta local y división > 490 MB sin copias extra.',
       content: MOODLE_CLIENT_PY,
     },
     {
