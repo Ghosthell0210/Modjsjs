@@ -5,6 +5,7 @@ import type {
   EndpointReferenceItem,
   PythonModuleFile,
 } from '../types/evisa.ts';
+import { downloadPythonBotZip } from '../utils/downloadPythonZip.ts';
 
 interface PythonAndDocsViewProps {
   comparison: CodeComparisonItem[];
@@ -18,6 +19,8 @@ export const PythonAndDocsView: React.FC<PythonAndDocsViewProps> = ({
   const [modules, setModules] = useState<PythonModuleFile[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('MoodleClient.py');
   const [copied, setCopied] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadErr, setDownloadErr] = useState<string | null>(null);
 
   useEffect(() => {
     fetch('/api/python/files')
@@ -38,6 +41,18 @@ export const PythonAndDocsView: React.FC<PythonAndDocsViewProps> = ({
     await navigator.clipboard.writeText(activeModule.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    setDownloadErr(null);
+    try {
+      await downloadPythonBotZip();
+    } catch (err: any) {
+      setDownloadErr(err?.message || 'Error descargando el ZIP.');
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -140,15 +155,21 @@ export const PythonAndDocsView: React.FC<PythonAndDocsViewProps> = ({
             </div>
           </div>
 
-          <a
-            href="/api/python/download.zip"
-            download="evisa_telegram_bot_corregido.zip"
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void handleDownload()}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            Descargar paquete (.zip)
-          </a>
+            {downloading ? 'Generando ZIP...' : 'Descargar paquete (.zip)'}
+          </button>
         </div>
+        {downloadErr && (
+          <div className="px-6 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700">
+            {downloadErr}
+          </div>
+        )}
 
         {/* File selector tabs */}
         <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">

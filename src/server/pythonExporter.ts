@@ -482,129 +482,118 @@ from MoodleClient import MoodleEvisaClient, ProfileRestrictionError
 
 load_dotenv()
 
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+FIXED_HOST = "https://aula.uclv.edu.cu/"
 USER_SESSIONS = {}
 DEFAULT_MOODLE = {"client": None, "username": None}
 
 
 def ask_console(prompt_text: str, default: str = "", strip_quotes: bool = False) -> str:
-    print(prompt_text, end="", flush=True)
-    try:
-        val = input().strip()
-    except EOFError:
-        val = ""
+    # Imprimir SIEMPRE con salto de línea y flush=True para que PluggedHost
+    # muestre claramente qué está pidiendo ANTES de que escribas.
+    print(f"\\n{prompt_text}", flush=True)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    val = line.strip() if line else ""
     if strip_quotes and val:
         val = val.strip('"').strip("'").strip()
     return val if val else default
 
 
-def save_env_config(token: str, host: str, proxy: str, allowed_ids: str) -> None:
+def save_env_config(token: str, allowed_ids: str) -> None:
     lines = [
         f"TELEGRAM_BOT_TOKEN={token}",
-        f"AULA_HOST={host}",
-        f"AULA_PROXY={proxy}",
         f"ALLOWED_CHAT_IDS={allowed_ids}",
     ]
+    existing_proxy = os.environ.get("AULA_PROXY", "").strip()
+    if existing_proxy:
+        lines.append(f"AULA_PROXY={existing_proxy}")
     with open(".env", "w", encoding="utf-8") as fh:
         fh.write("\\n".join(lines) + "\\n")
 
 
-def prompt_moodle_login_console(host: str, proxy: Optional[str]) -> None:
-    print("\\n--- Iniciar sesión en Moodle desde consola ---", flush=True)
-    user = ask_console("Escribe el USUARIO de Moodle y presiona Enter: ")
+def prompt_moodle_login_console(proxy: Optional[str]) -> None:
+    print("\\n--- Iniciar sesión en Moodle (https://aula.uclv.edu.cu/) ---", flush=True)
+    user = ask_console("Escribe tu USUARIO de Moodle y presiona Enter:")
     if not user:
-        print("  -> Cancelado: no escribiste ningún usuario.\\n", flush=True)
+        print("-> Cancelado: no escribiste ningún usuario.\\n", flush=True)
         return
-    print(f"  -> Usuario ingresado: {user}", flush=True)
+    print(f"-> Usuario recibido: {user}", flush=True)
     password = ask_console(
-        f"Escribe la CONTRASEÑA de Moodle para '{user}' (solo memoria, no se guarda): "
+        f"Escribe la CONTRASEÑA de Moodle para '{user}' y presiona Enter (solo en memoria, no se guarda):"
     )
     if not password:
-        print("  -> Cancelado: contraseña vacía.\\n", flush=True)
+        print("-> Cancelado: contraseña vacía.\\n", flush=True)
         return
-    print("  -> Conectando con Moodle...", flush=True)
+    print("-> Conectando con https://aula.uclv.edu.cu/ ...", flush=True)
     try:
-        client = MoodleEvisaClient(user, password, host=host, proxy_url=proxy)
+        client = MoodleEvisaClient(user, password, host=FIXED_HOST, proxy_url=proxy)
         if client.login():
             DEFAULT_MOODLE["client"] = client
             DEFAULT_MOODLE["username"] = user
             print(
-                f"  -> Sesión Moodle iniciada para '{user}' (tema: {client.theme or 'moodle'}).\\n",
+                f"-> Sesión Moodle iniciada para '{user}' (tema: {client.theme or 'moodle'}).\\n",
                 flush=True,
             )
         else:
-            print("  -> Moodle rechazó las credenciales.\\n", flush=True)
+            print("-> Moodle rechazó las credenciales.\\n", flush=True)
     except Exception as exc:
-        print(f"  -> Error conectando con Moodle: {exc}\\n", flush=True)
+        print(f"-> Error conectando con Moodle: {exc}\\n", flush=True)
 
 
 def interactive_console_setup() -> str:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    host = os.environ.get("AULA_HOST", "https://aula.uclv.edu.cu/").strip() or "https://aula.uclv.edu.cu/"
-    proxy = os.environ.get("AULA_PROXY", "").strip()
     allowed = os.environ.get("ALLOWED_CHAT_IDS", "").strip()
+    proxy = os.environ.get("AULA_PROXY", "").strip()
 
     if token and os.environ.get("CONSOLE_SETUP") != "1":
         return token
 
     print("\\n============================================================", flush=True)
-    print(" CONFIGURACION DE CREDENCIALES EN CONSOLA (PluggedHost)", flush=True)
-    print(" Escribe cada dato cuando se solicite y presiona Enter.", flush=True)
-    print("============================================================\\n", flush=True)
+    print(" CONFIGURACIÓN EN CONSOLA - BOT EVISA (aula.uclv.edu.cu)", flush=True)
+    print(" Lee cada pregunta y escribe tu respuesta cuando aparezca.", flush=True)
+    print(" El proxy se configura dentro de Telegram con /proxy.", flush=True)
+    print("============================================================", flush=True)
 
     while not token:
         token = ask_console(
-            "[1/5] Escribe el TOKEN del Bot de Telegram (obtenido en @BotFather): ",
+            "[1/3] Escribe el TOKEN del Bot de Telegram (de @BotFather) y presiona Enter:",
             strip_quotes=True,
         )
         if not token:
-            print("  -> El token es obligatorio para arrancar el bot.", flush=True)
-    print("  -> Token de Telegram recibido correctamente (no se muestra por seguridad).", flush=True)
+            print("-> El token es obligatorio para arrancar el bot.", flush=True)
+    print("-> Token de Telegram recibido correctamente (no se muestra por seguridad).", flush=True)
 
-    host_in = ask_console(
-        f"[2/5] Escribe la URL de Moodle [Enter para '{host}']: ",
-        default=host,
-        strip_quotes=True,
-    )
-    host = host_in.rstrip("/") + "/"
-    print(f"  -> Host Moodle configurado: {host}", flush=True)
-
-    proxy_in = ask_console(
-        "[3/5] Escribe el Proxy HTTP o SOCKS5 [Enter si es conexión directa]: ",
-        default=proxy,
-        strip_quotes=True,
-    )
-    proxy = proxy_in
-    print(f"  -> Proxy configurado: {proxy if proxy else 'Conexión directa'}", flush=True)
-
-    allowed_in = ask_console(
-        "[4/5] Escribe los Chat IDs autorizados separados por coma [Enter para todos]: ",
+    allowed = ask_console(
+        "[2/3] Escribe los Chat IDs autorizados separados por coma (o presiona Enter para permitir todos):",
         default=allowed,
     )
-    allowed = allowed_in
-    print(f"  -> Chats permitidos: {allowed if allowed else 'Cualquier chat'}", flush=True)
+    print(f"-> Chats permitidos: {allowed if allowed else 'Cualquier chat'}", flush=True)
 
     os.environ["TELEGRAM_BOT_TOKEN"] = token
-    os.environ["AULA_HOST"] = host
-    os.environ["AULA_PROXY"] = proxy
     os.environ["ALLOWED_CHAT_IDS"] = allowed
 
     want_moodle = ask_console(
-        "[5/5] ¿Quieres escribir ahora tu usuario y contraseña de Moodle en consola? (s/N): ",
+        "[3/3] ¿Quieres escribir ahora tu usuario y contraseña de Moodle? Escribe 's' para sí o presiona Enter para omitir (s/N):",
         default="n",
     ).lower()
     if want_moodle in ("s", "si", "sí", "y", "yes"):
-        prompt_moodle_login_console(host, proxy or None)
+        prompt_moodle_login_console(proxy or None)
     else:
-        print("  -> Omitido. Podrás iniciar sesión luego en Telegram con /login o escribiendo 'login' aquí.", flush=True)
+        print("-> Omitido. Podrás iniciar sesión luego en Telegram con /login o escribiendo 'login' aquí.", flush=True)
 
     save_env = ask_console(
-        "[Guardar] ¿Guardar token, host, proxy y chats en .env para próximos reinicios? "
-        "(La contraseña de Moodle NUNCA se guarda) (S/n): ",
+        "[Guardar] ¿Guardar Token y Chat IDs en .env para próximos reinicios? Escribe 's' o 'n' y presiona Enter (S/n):",
         default="s",
     ).lower()
     if save_env in ("s", "si", "sí", "y", "yes"):
-        save_env_config(token, host, proxy, allowed)
-        print("  -> Configuración guardada en .env.\\n", flush=True)
+        save_env_config(token, allowed)
+        print("-> Configuración guardada en .env (la contraseña de Moodle nunca se guarda).\\n", flush=True)
 
     return token
 
@@ -614,29 +603,29 @@ def console_command_listener() -> None:
         "------------------------------------------------------------\\n"
         "Consola interactiva lista. Comandos disponibles aquí:\\n"
         "  login  -> Escribir usuario y contraseña de Moodle ahora\\n"
-        "  estado -> Ver host, proxy y sesión Moodle activa\\n"
-        "  config -> Volver a pedir Token/Host/Proxy y guardar .env\\n"
+        "  estado -> Ver sesión Moodle activa\\n"
+        "  config -> Volver a configurar Token/Chat IDs y guardar .env\\n"
         "------------------------------------------------------------",
         flush=True,
     )
     while True:
         try:
-            cmd = input().strip().lower()
-        except EOFError:
-            break
+            line = sys.stdin.readline()
+            if not line:
+                break
+            cmd = line.strip().lower()
         except Exception:
             break
 
         if not cmd:
             continue
-        host = os.environ.get("AULA_HOST", "https://aula.uclv.edu.cu/")
         proxy = os.environ.get("AULA_PROXY") or None
         if cmd == "login":
-            prompt_moodle_login_console(host, proxy)
+            prompt_moodle_login_console(proxy)
         elif cmd == "estado":
             logged = bool(DEFAULT_MOODLE["client"] and DEFAULT_MOODLE["client"].logged_in)
             print(
-                f"Host: {host} | Proxy: {proxy or 'Directo'} | "
+                f"Host fijo: {FIXED_HOST} | "
                 f"Sesión consola: {DEFAULT_MOODLE['username'] if logged else 'Inactiva'}",
                 flush=True,
             )
@@ -647,7 +636,7 @@ def console_command_listener() -> None:
             os.environ.pop("CONSOLE_SETUP", None)
             if new_tok != old_tok:
                 print(
-                    "  -> Cambiaste el Token de Telegram. Reinicia el servidor en PluggedHost para aplicarlo.",
+                    "-> Cambiaste el Token de Telegram. Reinicia el servidor en PluggedHost para aplicarlo.",
                     flush=True,
                 )
         else:
@@ -671,7 +660,7 @@ def is_authorized(chat_id: int) -> bool:
 def get_cfg(chat_id: int) -> dict:
     if chat_id not in USER_SESSIONS:
         USER_SESSIONS[chat_id] = {
-            "host": os.environ.get("AULA_HOST", "https://aula.uclv.edu.cu/"),
+            "host": FIXED_HOST,
             "proxy": os.environ.get("AULA_PROXY") or None,
             "mode": "calendar",
             "client": None,
@@ -695,29 +684,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Acceso restringido. Tu Chat ID es: {update.effective_chat.id}")
         return
     await update.message.reply_text(
-        "Bot EVISA (aula.uclv.edu.cu)\\n"
+        "Bot EVISA (https://aula.uclv.edu.cu/)\\n"
         "/login <usuario> <pass> - Iniciar sesión (borra el mensaje)\\n"
         "/logout - Cerrar sesión\\n"
         "/mode <calendar|perfil> - Elegir destino\\n"
         "/bundle <nombre> - Agrupar partes en 1 evento\\n"
         "/publish - Publicar lote en Calendario\\n"
         "/cancel - Cancelar lote pendiente\\n"
-        "/host <url> - Cambiar host Moodle\\n"
-        "/proxy <url|off> - Proxy HTTP/SOCKS5 opcional\\n"
+        "/proxy <url|off> - Configurar proxy HTTP/SOCKS5 en el bot\\n"
         "/status - Ver estado actual"
     )
-
-
-async def cmd_host(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_chat.id):
-        return
-    cfg = get_cfg(update.effective_chat.id)
-    if not context.args:
-        await update.message.reply_text(f"Host actual: {cfg['host']}")
-        return
-    cfg["host"] = context.args[0].strip().rstrip("/") + "/"
-    cfg["client"] = None
-    await update.message.reply_text(f"Host actualizado a: {cfg['host']}")
 
 
 async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -725,12 +701,17 @@ async def cmd_proxy(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     cfg = get_cfg(update.effective_chat.id)
     val = context.args[0].strip() if context.args else ""
+    active_client = cfg["client"] or DEFAULT_MOODLE["client"]
     if not val or val.lower() == "off":
         cfg["proxy"] = None
-        await update.message.reply_text("Proxy desactivado.")
+        if active_client:
+            active_client.session.proxies.clear()
+        await update.message.reply_text("Proxy desactivado (conexión directa).")
         return
     cfg["proxy"] = val
-    await update.message.reply_text("Proxy configurado correctamente.")
+    if active_client:
+        active_client.session.proxies.update({"http": val, "https": val})
+    await update.message.reply_text("Proxy configurado correctamente en el bot.")
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -748,7 +729,7 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     username = context.args[0]
     password = " ".join(context.args[1:])
-    client = MoodleEvisaClient(username, password, host=cfg["host"], proxy_url=cfg["proxy"])
+    client = MoodleEvisaClient(username, password, host=FIXED_HOST, proxy_url=cfg["proxy"])
     try:
         if client.login():
             cfg["client"] = client
@@ -818,7 +799,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = get_cfg(update.effective_chat.id)
     client, active_user = resolve_client(cfg)
     await update.message.reply_text(
-        f"Host: {cfg['host']}\\n"
+        f"Host: {FIXED_HOST}\\n"
+        f"Proxy: {'Configurado' if cfg['proxy'] else 'Directo'}\\n"
         f"Sesión Moodle: {'Activa (' + str(active_user) + ')' if client else 'Inactiva'}\\n"
         f"Modo: {cfg['mode']}\\n"
         f"Lote pendiente: {cfg['bundle_name'] or 'Ninguno'} ({len(cfg['bundle_files'])} partes)"
@@ -922,7 +904,6 @@ def main():
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
-    app.add_handler(CommandHandler("host", cmd_host))
     app.add_handler(CommandHandler("proxy", cmd_proxy))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("logout", cmd_logout))
@@ -942,16 +923,14 @@ if __name__ == "__main__":
     main()
 `;
 
-const REQUIREMENTS_TXT = `requests>=2.31.0
-beautifulsoup4>=4.12.2
-python-telegram-bot>=20.7
+const REQUIREMENTS_TXT = `requests>=2.32.0
+beautifulsoup4>=4.12.3
+python-telegram-bot>=21.6
 python-dotenv>=1.0.1
 PySocks>=1.7.1
 `;
 
 const ENV_EXAMPLE_PY = `TELEGRAM_BOT_TOKEN=
-AULA_HOST=https://aula.uclv.edu.cu/
-AULA_PROXY=
 ALLOWED_CHAT_IDS=
 `;
 
@@ -961,8 +940,9 @@ const README_MD = `# Bot de Telegram para Moodle EVISA (aula.uclv.edu.cu)
 1. Crea un servidor **Python** en PluggedHost.
 2. Sube el contenido de este ZIP (\`main.py\`, \`MoodleClient.py\`, \`requirements.txt\`) al directorio raíz mediante **File Manager** o **SFTP**.
 3. En **Startup**, asegúrate de que el archivo principal de arranque sea \`main.py\` (PluggedHost instalará \`requirements.txt\` automáticamente).
-4. Inicia el servidor: **la consola te pedirá paso a paso** el Token de Telegram, el host de Moodle, el proxy (opcional), los Chat IDs y, si lo deseas, tu usuario y contraseña de Moodle (solo en memoria).
-5. También puedes escribir \`login\`, \`estado\` o \`config\` directamente en la consola de PluggedHost en cualquier momento mientras el bot está encendido.
+4. Inicia el servidor: **la consola te mostrará primero cada pregunta** (Token de Telegram, Chat IDs opcionales y, si quieres, tu usuario y contraseña de Moodle en memoria).
+5. El host es fijo (\`https://aula.uclv.edu.cu/\`) y el proxy se configura directamente dentro de Telegram con \`/proxy <url|off>\`.
+6. También puedes escribir \`login\`, \`estado\` o \`config\` en la consola de PluggedHost en cualquier momento mientras el bot está encendido.
 `;
 
 export function getPythonPackageFiles(): PythonModuleFile[] {
@@ -978,7 +958,7 @@ export function getPythonPackageFiles(): PythonModuleFile[] {
       filename: 'main.py',
       title: 'Bot de Telegram (PluggedHost / Python 3.10+)',
       description:
-        'Incluye soporte .env, /login (borra credenciales), /mode, /bundle, /publish en evento único, /host, /proxy y /status.',
+        'Host fijo a https://aula.uclv.edu.cu/, proxy desde Telegram (/proxy), prompts en consola antes de escribir, /login, /mode, /bundle, /publish y /status.',
       content: MAIN_BOT_PY,
     },
     {
@@ -990,7 +970,7 @@ export function getPythonPackageFiles(): PythonModuleFile[] {
     {
       filename: '.env.example',
       title: 'Plantilla de Variables',
-      description: 'Variables de entorno opcionales para PluggedHost si no usas la pestaña Startup.',
+      description: 'Variables de entorno opcionales para PluggedHost si no usas la configuración en consola.',
       content: ENV_EXAMPLE_PY,
     },
     {

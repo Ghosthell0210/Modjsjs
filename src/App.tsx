@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Bot,
+  Download,
   FileCode2,
   Menu,
   Upload,
@@ -17,6 +18,7 @@ import type {
   DiagnosticReport,
   EndpointReferenceItem,
 } from './types/evisa.ts';
+import { downloadPythonBotZip } from './utils/downloadPythonZip.ts';
 
 type SectionId = 'diagnostico' | 'telegram' | 'subida' | 'codigo';
 
@@ -63,6 +65,18 @@ export default function App() {
   const [researchError, setResearchError] = useState<string | null>(null);
 
   const [botStatus, setBotStatus] = useState<BotStatusResponse | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+
+  const handleDownloadZip = async () => {
+    setDownloadingZip(true);
+    try {
+      await downloadPythonBotZip();
+    } catch (err: any) {
+      setResearchError(err?.message || 'Error descargando el paquete ZIP.');
+    } finally {
+      setDownloadingZip(false);
+    }
+  };
 
   const fetchResearch = useCallback(async () => {
     setLoadingResearch(true);
@@ -156,12 +170,23 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-5 border-t border-slate-200 text-xs text-slate-500 space-y-1">
-          <p className="font-medium text-slate-700">Instancia verificada</p>
-          <p className="font-mono truncate">aula.uclv.edu.cu</p>
-          <p className="tabular-nums">
-            Bot: {botStatus?.running ? 'Activo' : 'Detenido'} · repo_id=5
-          </p>
+        <div className="p-5 border-t border-slate-200 text-xs text-slate-500 space-y-3">
+          <div className="space-y-1">
+            <p className="font-medium text-slate-700">Instancia verificada</p>
+            <p className="font-mono truncate">aula.uclv.edu.cu</p>
+            <p className="tabular-nums">
+              Bot: {botStatus?.running ? 'Activo' : 'Detenido'} · repo_id=5
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={downloadingZip}
+            onClick={() => void handleDownloadZip()}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {downloadingZip ? 'Generando ZIP...' : 'Descargar ZIP PluggedHost'}
+          </button>
         </div>
       </aside>
 
@@ -207,6 +232,17 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="p-4 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={downloadingZip}
+                onClick={() => void handleDownloadZip()}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {downloadingZip ? 'Generando ZIP...' : 'Descargar ZIP PluggedHost'}
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -232,7 +268,7 @@ export default function App() {
           </div>
 
           <div className="shrink-0">
-            {activeSection !== 'subida' ? (
+            {activeSection === 'telegram' ? (
               <button
                 type="button"
                 onClick={() => handleSelectSection('subida')}
@@ -241,13 +277,15 @@ export default function App() {
                 Probar subida real
               </button>
             ) : (
-              <a
-                href="/api/python/download.zip"
-                download="evisa_telegram_bot_corregido.zip"
-                className="inline-block px-4 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+              <button
+                type="button"
+                disabled={downloadingZip}
+                onClick={() => void handleDownloadZip()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
               >
-                Descargar bot Python
-              </a>
+                <Download className="w-3.5 h-3.5" />
+                {downloadingZip ? 'Generando ZIP...' : 'Descargar bot (.zip)'}
+              </button>
             )}
           </div>
         </header>
