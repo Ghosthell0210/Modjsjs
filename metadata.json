@@ -1,0 +1,6 @@
+{
+  "name": "EVISA Moodle & Telegram Bot",
+  "description": "Consola técnica de diagnóstico Moodle para aula.uclv.edu.cu y Bot de Telegram con subida real y persistente a Perfil y Calendario.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
